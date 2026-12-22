@@ -890,7 +890,9 @@ const proposalSchema = z.object({
         falsification: z.string().describe("什么情况说明这个判断错了，一句话"),
         confidence: z
           .number()
-          .transform((v) => Math.max(0, Math.min(100, Math.round(v)))),
+          .transform((v) =>
+            Math.max(0, Math.min(100, Math.round(v <= 1 ? v * 100 : v))),
+          ),
         catalystType: z
           .enum(["hard", "soft"])
           .catch("soft")
