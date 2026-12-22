@@ -15,6 +15,13 @@
       "when": 1797950470915,
       "tag": "0002_runs_table_drop_scaffold",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797954137903,
+      "tag": "0003_run_progress_stages",
+      "breakpoints": true
     }
   ]
 }

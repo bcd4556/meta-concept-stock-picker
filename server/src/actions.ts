@@ -14,11 +14,96 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { desc, lt } from "drizzle-orm";
+import { desc, eq, lt } from "drizzle-orm";
 import * as schema from "./schema";
 
 const REFRESH_KEY = "pick";
 const UA = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" };
+
+// Pipeline stages with calibrated expected durations (measured runs land
+// around 60-90s; model prediction is the long pole). cumEndPct is where the
+// progress bar sits when the stage completes; the client interpolates
+// within the current stage and derives the ETA from these weights, widening
+// the estimate when a stage overruns instead of pretending it is on time.
+const STAGES = [
+  { id: "gather", label: "读今日快讯与盘面复盘", expectedSec: 12, cumEndPct: 16 },
+  { id: "predict", label: "模型预测明日概念主题", expectedSec: 38, cumEndPct: 66 },
+  { id: "quotes", label: "行情校验候选股", expectedSec: 6, cumEndPct: 74 },
+  { id: "enrich", label: "拉财报与K线逐只打分", expectedSec: 16, cumEndPct: 95 },
+  { id: "save", label: "打分落库", expectedSec: 3, cumEndPct: 100 },
+] as const;
+type StageId = (typeof STAGES)[number]["id"] | "done";
+const DEFAULT_EXPECTED_TOTAL_SEC = STAGES.reduce(
+  (a, s) => a + s.expectedSec,
+  0,
+);
+
+const progressSchema = z
+  .object({
+    stage: z.string(),
+    detail: z.string(),
+    subDone: z.number(),
+    subTotal: z.number(),
+    expectedTotalSec: z.number(),
+    startedAt: z.string(),
+    stageStartedAt: z.string(),
+    stages: z.array(
+      z.object({
+        id: z.string(),
+        label: z.string(),
+        expectedSec: z.number(),
+        cumEndPct: z.number(),
+      }),
+    ),
+  })
+  .nullable();
+
+interface ProgressState {
+  startedAt: string;
+  expectedTotalSec: number;
+}
+
+async function reportProgress(
+  ctx: Ctx,
+  state: ProgressState,
+  stage: StageId,
+  detail = "",
+  subDone = 0,
+  subTotal = 0,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const db = ctx.db<typeof schema>();
+  const row = {
+    key: REFRESH_KEY,
+    stage,
+    detail,
+    subDone,
+    subTotal,
+    expectedTotalSec: state.expectedTotalSec,
+    startedAt: state.startedAt,
+    stageStartedAt: nowIso,
+    updatedAt: nowIso,
+  };
+  await db
+    .insert(schema.runProgress)
+    .values(row)
+    .onConflictDoUpdate({ target: schema.runProgress.key, set: row });
+}
+
+// Sub-progress within a stage (enrich: candidates done) must not reset
+// stageStartedAt, or the client's within-stage interpolation restarts.
+async function reportSubProgress(
+  ctx: Ctx,
+  detail: string,
+  subDone: number,
+  subTotal: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.runProgress)
+    .set({ detail, subDone, subTotal, updatedAt: new Date().toISOString() })
+    .where(eq(schema.runProgress.key, REFRESH_KEY));
+}
 
 // Per-source deadlines. Without these, one hung upstream (Eastmoney/Tencent
 // occasionally stall a connection) blocks the whole pipeline until the
@@ -161,6 +246,12 @@ export const Actions = {
         }),
       ),
       status: refreshStatusSchema,
+      // Server clock at response time. The client derives run elapsed from
+      // serverNow - status.attemptedAt on every poll, so the elapsed display
+      // keeps advancing even when the shell webview throttles page timers
+      // (setInterval / visibility-gated polling can freeze in an iframe).
+      serverNow: z.string(),
+      progress: progressSchema,
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -184,6 +275,39 @@ export const Actions = {
           };
         }
       }
+      const status = await refreshStatus(ctx, REFRESH_KEY);
+      // Live stage progress, only while a run is actually in flight and the
+      // progress row belongs to that run (started near its attemptedAt);
+      // a stale row from a previous run must not pose as current progress.
+      let progress: z.infer<typeof progressSchema> = null;
+      if (status.running) {
+        const rowsP = await db
+          .select()
+          .from(schema.runProgress)
+          .where(eq(schema.runProgress.key, REFRESH_KEY))
+          .limit(1);
+        const p = rowsP[0];
+        const attemptedMs = status.attemptedAt
+          ? Date.parse(status.attemptedAt)
+          : null;
+        if (
+          p &&
+          p.stage !== "done" &&
+          (attemptedMs === null ||
+            Math.abs(Date.parse(p.startedAt) - attemptedMs) < 15_000)
+        ) {
+          progress = {
+            stage: p.stage,
+            detail: p.detail,
+            subDone: p.subDone,
+            subTotal: p.subTotal,
+            expectedTotalSec: p.expectedTotalSec,
+            startedAt: p.startedAt,
+            stageStartedAt: p.stageStartedAt,
+            stages: STAGES.map((s) => ({ ...s })),
+          };
+        }
+      }
       return {
         run,
         history: rows.map((r) => ({
@@ -192,7 +316,9 @@ export const Actions = {
           targetDate: r.targetDate,
           createdAt: r.createdAt.toISOString(),
         })),
-        status: await refreshStatus(ctx, REFRESH_KEY),
+        status,
+        serverNow: new Date().toISOString(),
+        progress,
       };
     },
   }),
@@ -210,13 +336,35 @@ export const Actions = {
       // The caller polls getDashboard and picks up the running run's result.
       const current = await refreshStatus(ctx, REFRESH_KEY);
       if (current.running) return { status: current };
+      // Calibrate the ETA from the last completed run's measured duration
+      // (clamped so one pathological run doesn't poison the estimate).
+      let expectedTotalSec = DEFAULT_EXPECTED_TOTAL_SEC;
+      const prevRows = await db
+        .select()
+        .from(schema.runProgress)
+        .where(eq(schema.runProgress.key, REFRESH_KEY))
+        .limit(1);
+      const prev = prevRows[0];
+      if (prev && prev.stage === "done") {
+        const lastSec =
+          (Date.parse(prev.updatedAt) - Date.parse(prev.startedAt)) / 1000;
+        if (Number.isFinite(lastSec) && lastSec > 0) {
+          expectedTotalSec = Math.round(
+            Math.max(55, Math.min(120, lastSec)),
+          );
+        }
+      }
+      const progressState: ProgressState = {
+        startedAt: new Date().toISOString(),
+        expectedTotalSec,
+      };
       const status = await refreshData(ctx, REFRESH_KEY, {
         label: "选股结果",
         // Hard cap for the whole pipeline. Per-stage deadlines below keep a
         // normal run at ~1-2 min; this only bounds a pathological one so the
         // page never sits on "选股中" for ten minutes.
         timeoutMs: 240_000,
-        fetch: (signal) => buildPayload(ctx, signal),
+        fetch: (signal) => buildPayload(ctx, signal, progressState),
         save: async (payload) => {
           await db.insert(schema.runs).values({
             dataDate: payload.dataDate,
@@ -234,6 +382,7 @@ export const Actions = {
               .delete(schema.runs)
               .where(lt(schema.runs.id, cutoff.id + 1));
           }
+          await reportProgress(ctx, progressState, "done");
         },
       });
       ctx.invalidateQueries();
@@ -614,8 +763,13 @@ const proposalSchema = z.object({
     .max(5),
 });
 
-async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
+async function buildPayload(
+  ctx: Ctx,
+  signal: AbortSignal,
+  progress: ProgressState,
+): Promise<Payload> {
   const today = shanghaiToday();
+  await reportProgress(ctx, progress, "gather");
   const [news, searchA, searchB, indices] = await Promise.all([
     // A stalled news endpoint degrades to search-only instead of failing
     // (or hanging) the whole run.
@@ -657,6 +811,12 @@ async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
     .map((n) => `${n.time} ${n.title} ${n.summary}`)
     .join("\n");
 
+  await reportProgress(
+    ctx,
+    progress,
+    "predict",
+    `已读快讯 ${news.length} 条，模型分析中（这步最耗时）`,
+  );
   const proposal = await ctx.inference.complete(
     [
       `今天是 ${today}（Asia/Shanghai）。请基于下面的今日财经快讯和盘面复盘，预测下一个交易日机构资金最可能炒作的 3-5 个A股概念主题，并为每个主题挑 3-6 只紧密相关的候选股。`,
@@ -697,6 +857,12 @@ async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
   const codes = [...byCode.keys()].slice(0, 24);
   if (codes.length === 0) throw new Error("未能生成有效候选股");
 
+  await reportProgress(
+    ctx,
+    progress,
+    "quotes",
+    `${proposal.themes.length} 个主题 · ${codes.length} 只候选待校验`,
+  );
   const quotes = await fetchQuotes(codes, signal);
   const valid = codes.filter((code) => {
     const q = quotes.get(code);
@@ -704,14 +870,31 @@ async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
   });
   if (valid.length === 0) throw new Error("候选股行情校验全部失败");
 
+  await reportProgress(
+    ctx,
+    progress,
+    "enrich",
+    `0/${valid.length} 只`,
+    0,
+    valid.length,
+  );
+  let enrichedDone = 0;
   const enriched = await mapLimited(valid, 6, async (code) => {
     if (signal.aborted) throw new Error("选股超时");
     const [fin, tape] = await Promise.all([
       fetchFinancials(code, signal),
       fetchTape(code, signal),
     ]);
+    enrichedDone += 1;
+    await reportSubProgress(
+      ctx,
+      `${enrichedDone}/${valid.length} 只`,
+      enrichedDone,
+      valid.length,
+    ).catch(() => undefined);
     return { code, fin, tape };
   });
+  await reportProgress(ctx, progress, "save", `${valid.length} 只打分完成`);
 
   const candidates: Candidate[] = enriched.map(({ code, fin, tape }) => {
     const q = quotes.get(code) as Quote;

@@ -11,3 +11,20 @@ export const runs = sqliteTable("runs", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// Live pipeline progress for the in-flight run (one row, key = refresh key).
+// The pipeline writes its current stage here as it goes; the dashboard polls
+// it to show a real percentage / stage name / ETA instead of a blind wait.
+// After a run finishes the row stays as "done" so the next run can calibrate
+// its expected total duration from the last measured one.
+export const runProgress = sqliteTable("run_progress", {
+  key: text("key").primaryKey(),
+  stage: text("stage").notNull(),
+  detail: text("detail").notNull().default(""),
+  subDone: integer("sub_done").notNull().default(0),
+  subTotal: integer("sub_total").notNull().default(0),
+  expectedTotalSec: integer("expected_total_sec").notNull().default(75),
+  startedAt: text("started_at").notNull(),
+  stageStartedAt: text("stage_started_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});

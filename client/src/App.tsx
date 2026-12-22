@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -185,38 +185,152 @@ export function App() {
     // While a run is going (this tab's click, a reopened page, or the
     // scheduled run), poll so the fresh result swaps in on its own and the
     // button unlocks even if the original request connection dropped.
+    // refetchIntervalInBackground is load-bearing: inside the shell iframe
+    // document.visibilityState can report "hidden" while the user is looking
+    // at the page, and TanStack then skips interval refetches entirely —
+    // the poll heartbeat dies and the elapsed display freezes at 0:00.
     refetchInterval: (query) =>
-      refresh.isPending || query.state.data?.status.running ? 4000 : false,
+      refresh.isPending || query.state.data?.status.running ? 2000 : false,
+    refetchIntervalInBackground: true,
   });
 
   const serverRunning = dash.data?.status.running ?? false;
   const running = refresh.isPending || serverRunning;
   const attemptedAt = dash.data?.status.attemptedAt;
-  const startedAt =
-    serverRunning && attemptedAt
-      ? Date.parse(attemptedAt)
-      : localStartedAt;
-  // Poll responses also advance the clock, so the elapsed display keeps
-  // moving even if the OS throttles the 1s interval timer.
+  const attemptedMs =
+    serverRunning && attemptedAt ? Date.parse(attemptedAt) : null;
+  // Anchor on the earliest known start so switching from the local click
+  // time to the server's attemptedAt never resets the display to 0. Ignore
+  // a server anchor implausibly in the future (clock skew) — the local
+  // click anchor still drives the clock then.
+  const anchors = [
+    localStartedAt,
+    attemptedMs !== null && attemptedMs <= now + 5000 ? attemptedMs : null,
+  ].filter((v): v is number => v !== null && Number.isFinite(v));
+  const startedAt = anchors.length > 0 ? Math.min(...anchors) : null;
+  // Two independent heartbeats advance the clock: the local interval timer
+  // (below) and each poll response, whose serverNow - attemptedAt is the
+  // true elapsed even if page timers are throttled in the webview.
   const effectiveNow = Math.max(now, dash.dataUpdatedAt || 0);
-  const elapsedSec =
+  const localElapsed =
     running && startedAt
       ? Math.max(0, Math.floor((effectiveNow - startedAt) / 1000))
       : 0;
+  const serverElapsed =
+    running && attemptedMs !== null && dash.data?.serverNow
+      ? Math.max(
+          0,
+          Math.floor((Date.parse(dash.data.serverNow) - attemptedMs) / 1000),
+        )
+      : 0;
+  // Monotonic within a run: whichever heartbeat fires, the number only
+  // moves forward, never back to 0 mid-run.
+  const shownElapsedRef = useRef(0);
+  if (!running) shownElapsedRef.current = 0;
+  const elapsedSec = running
+    ? Math.max(localElapsed, serverElapsed, shownElapsedRef.current)
+    : 0;
+  shownElapsedRef.current = elapsedSec;
   const elapsedText = `${Math.floor(elapsedSec / 60)}分${String(elapsedSec % 60).padStart(2, "0")}秒`;
-  const stageHint =
-    elapsedSec < 25
-      ? "正在读今日快讯和盘面复盘"
-      : elapsedSec < 110
-        ? "正在预测明日概念主题（模型分析，这步最耗时）"
-        : "正在拉行情、财报逐只打分，或在等某个慢数据源返回";
+
+  // Real stage progress from the server pipeline (gather → predict → quotes
+  // → enrich → save), interpolated within the current stage so the bar and
+  // ETA move every second instead of jumping only at stage boundaries.
+  const progress = dash.data?.progress ?? null;
+  const stageIdx = progress
+    ? progress.stages.findIndex((s) => s.id === progress.stage)
+    : -1;
+  const stage = stageIdx >= 0 ? progress?.stages[stageIdx] : undefined;
+  const expectedTotalSec = progress?.expectedTotalSec ?? 75;
+  let progressPct = 0;
+  let etaSec = Math.max(5, expectedTotalSec - elapsedSec);
+  if (progress && stage) {
+    const prevCum =
+      stageIdx === 0 ? 0 : (progress.stages[stageIdx - 1]?.cumEndPct ?? 0);
+    const span = stage.cumEndPct - prevCum;
+    const stageElapsed = Math.max(
+      0,
+      elapsedSec -
+        (Date.parse(progress.stageStartedAt) -
+          Date.parse(progress.startedAt)) /
+          1000,
+    );
+    // Within-stage fraction: linear to 92% at the stage's expected duration,
+    // then a slow creep — the bar never claims a stage is done before the
+    // server says so, and never sits perfectly still during an overrun.
+    let frac =
+      stageElapsed <= stage.expectedSec
+        ? 0.92 * (stageElapsed / stage.expectedSec)
+        : 0.92 +
+          0.07 * (1 - Math.exp(-(stageElapsed - stage.expectedSec) / 30));
+    if (progress.subTotal > 0) {
+      frac = Math.max(frac, Math.min(0.98, progress.subDone / progress.subTotal));
+    }
+    progressPct = Math.min(99, prevCum + span * frac);
+    const laterSec = progress.stages
+      .slice(stageIdx + 1)
+      .reduce((a, s) => a + s.expectedSec, 0);
+    // Stage remaining: expected share left, but if the stage is already
+    // overrunning, widen the estimate the longer it drags (a slow source
+    // shouldn't keep promising "5 seconds" for a minute).
+    const stageRemaining =
+      stageElapsed <= stage.expectedSec
+        ? stage.expectedSec * (1 - frac)
+        : Math.min(
+            60,
+            stage.expectedSec * 0.2 + (stageElapsed - stage.expectedSec) * 0.4,
+          );
+    etaSec = (stageRemaining + laterSec) * (expectedTotalSec / 75);
+    if (elapsedSec > expectedTotalSec) {
+      etaSec = Math.max(
+        etaSec,
+        Math.min(60, 15 + (elapsedSec - expectedTotalSec) * 0.3),
+      );
+    }
+  } else if (running) {
+    // No server progress yet (first poll after click): time-based estimate
+    // against the calibrated total, capped so it never claims near-done.
+    progressPct = Math.min(92, (elapsedSec / expectedTotalSec) * 100);
+  }
+  // Hard cap: the pipeline aborts at 240s, so the ETA never promises beyond it.
+  etaSec = Math.max(5, Math.min(etaSec, Math.max(5, 240 - elapsedSec)));
+  const etaRounded = Math.max(5, Math.round(etaSec / 5) * 5);
+  const etaText =
+    etaRounded >= 60
+      ? `约 ${Math.floor(etaRounded / 60)} 分 ${String(etaRounded % 60).padStart(2, "0")} 秒`
+      : `约 ${etaRounded} 秒`;
+  // Bar only moves forward within a run.
+  const shownPctRef = useRef(0);
+  if (!running) shownPctRef.current = 0;
+  const shownPct = running
+    ? Math.max(progressPct, shownPctRef.current)
+    : progressPct;
+  shownPctRef.current = shownPct;
 
   useEffect(() => {
     if (!running) return;
-    setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
+    const tick = () => setNow(Date.now());
+    tick();
+    const t = setInterval(tick, 500);
+    // Webviews throttle/suspend timers in iframes they consider hidden;
+    // wake the clock on every visibility/focus transition too, so returning
+    // to the page immediately shows the true elapsed instead of a frozen 0.
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("focus", tick);
+    window.addEventListener("pageshow", tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("focus", tick);
+      window.removeEventListener("pageshow", tick);
+    };
   }, [running]);
+
+  // Drop the click anchor once the run ends; otherwise the next scheduled
+  // run (no click) would anchor on this stale time and show a huge elapsed.
+  useEffect(() => {
+    if (!running && localStartedAt !== null) setLocalStartedAt(null);
+  }, [running, localStartedAt]);
 
   const statusError =
     !running && dash.data?.status.error
@@ -303,7 +417,7 @@ export function App() {
               className={`text-xs ${!running && notice ? "text-[var(--up)]" : "text-[var(--dim)]"}`}
             >
               {running
-                ? `正在选股 · 已用时 ${elapsedText}（通常1-2分钟，最长4分钟自动结束）`
+                ? `正在选股 · ${Math.floor(shownPct)}% · 已用时 ${elapsedText} · 预计还需${etaText}`
                 : notice
                   ? notice
                   : payload
@@ -358,26 +472,58 @@ export function App() {
           </button>
           {running && (
             <div className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              <div className="flex items-baseline gap-2">
+                <span className="num text-2xl font-bold leading-none text-[var(--gold)]">
+                  {Math.floor(shownPct)}%
+                </span>
+                <span className="min-w-0 flex-1 text-sm font-medium leading-snug text-[var(--text)]">
+                  {stage ? stage.label : "正在启动选股"}
+                  {progress?.detail ? (
+                    <span className="font-normal text-[var(--dim)]">
+                      {" "}· {progress.detail}
+                    </span>
+                  ) : null}
+                </span>
+              </div>
               <div
                 role="progressbar"
-                aria-label="选股进度（按已用时估算）"
+                aria-label="选股进度"
                 aria-valuemin={0}
-                aria-valuemax={240}
-                aria-valuenow={Math.min(elapsedSec, 240)}
-                className="h-1.5 overflow-hidden rounded-full bg-[var(--surface2)]"
+                aria-valuemax={100}
+                aria-valuenow={Math.floor(shownPct)}
+                className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--surface2)]"
               >
                 <div
-                  className="h-full rounded-full bg-[var(--gold)] transition-[width] duration-1000"
-                  style={{
-                    width: `${Math.min(96, (elapsedSec / 150) * 100)}%`,
-                  }}
+                  className="h-full rounded-full bg-[var(--gold)] transition-[width] duration-500"
+                  style={{ width: `${shownPct}%` }}
                 />
               </div>
-              <p className="mt-2 text-sm text-[var(--text)]">
-                进度估算：{stageHint}
+              <p className="num mt-2 text-sm text-[var(--text)]">
+                已用时 {elapsedText} · 预计还需{etaText}
+                <span className="text-xs text-[var(--dim)]">
+                  {" "}（按历史约 {expectedTotalSec} 秒一轮估算，数据源慢时会自动放宽，最长 4 分钟）
+                </span>
               </p>
-              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
-                读快讯 → 预测概念 → 拉行情财报打分，要串好几个数据源，所以要等一两分钟，不是卡死。
+              {progress && (
+                <ol className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                  {progress.stages.map((s, i) => (
+                    <li
+                      key={s.id}
+                      className={
+                        i < stageIdx
+                          ? "text-[var(--down)]"
+                          : i === stageIdx
+                            ? "font-semibold text-[var(--gold)]"
+                            : "text-[var(--dim)]"
+                      }
+                    >
+                      {i < stageIdx ? "✓ " : i === stageIdx ? "● " : "○ "}
+                      {s.label}
+                    </li>
+                  ))}
+                </ol>
+              )}
+              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
                 下面先看上一份结果，跑完会自动换成新的；关掉页面再回来也不会重复跑。
               </p>
             </div>
