@@ -3,7 +3,7 @@ import { README_MD } from "./githubReadme";
 import desktopShot from "./assets/dashboard-desktop.svg";
 import mobileShot from "./assets/dashboard-mobile.svg";
 
-const REPO_NAME = "a-share-quant-picker";
+const REPO_NAME = "meta-concept-stock-picker";
 const REPO_DESC =
   "参考当天财经新闻预测明日机构炒作概念，按相关性/估值/盈利质量/成长性/交易盘面量化打分的 A股选股仪表盘";
 const REPO_TOPICS = "a-share, quant, stock-picker, react, typescript, tailwindcss";
@@ -15,7 +15,7 @@ const PUSH_COMMANDS = [
   `git remote add origin https://github.com/bcd4556/${REPO_NAME}.git`,
   "git push -u origin main",
 ].join("\n");
-const REPO_URL = "https://github.com/bcd4556/a-share-quant-picker";
+const REPO_URL = `https://github.com/bcd4556/${REPO_NAME}`;
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -90,7 +90,7 @@ export function GithubPanel() {
         <h2 className="text-lg font-semibold">已发布到 GitHub ✓</h2>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
           完整源代码、中文 README 和界面截图已推送到公开仓库{" "}
-          <span className="num">bcd4556/a-share-quant-picker</span> 的 main 分支。
+          <span className="num">bcd4556/{REPO_NAME}</span> 的 main 分支。
           点下方按钮打开仓库即可查看；简介与 Topics 可在仓库 About 里按下面推荐内容添加。
         </p>
         <div className="mt-3 flex flex-wrap gap-2">

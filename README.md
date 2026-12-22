@@ -1,4 +1,4 @@
-# A股量化选股（A-Share Quant Picker）
+# A股量化选股（Meta Concept Stock Picker）
 
 > 参考当天实时财经新闻，预测下一个交易日机构资金最可能炒作的概念主题，
 > 再从紧密相关的概念股中，按估值、盈利质量、成长性、交易盘面四组指标量化打分，
@@ -201,11 +201,11 @@ bun run build
 
 ## 上传到 GitHub
 
-本项目已发布到 GitHub：**https://github.com/bcd4556/a-share-quant-picker**
+本项目已发布到 GitHub：**https://github.com/bcd4556/meta-concept-stock-picker**
 
 仓库信息：
 
-- **仓库名**：`a-share-quant-picker`
+- **仓库名**：`meta-concept-stock-picker`
 - **简介（About）**：`参考当天财经新闻预测明日机构炒作概念，按相关性/估值/盈利质量/成长性/交易盘面量化打分的 A股选股仪表盘`
 - **Topics**：`a-share`、`quant`、`stock-picker`、`react`、`typescript`、`tailwindcss`
 
@@ -218,7 +218,7 @@ git init
 git add .
 git commit -m "feat: A股量化选股仪表盘（新闻预测概念 + 五维打分）"
 git branch -M main
-git remote add origin https://github.com/bcd4556/a-share-quant-picker.git
+git remote add origin https://github.com/bcd4556/meta-concept-stock-picker.git
 git push -u origin main
 ```
 
