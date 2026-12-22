@@ -3,7 +3,7 @@ import { README_MD } from "./githubReadme";
 import desktopShot from "./assets/dashboard-desktop.svg";
 import mobileShot from "./assets/dashboard-mobile.svg";
 
-const REPO_NAME = "meta-concept-stock-picker";
+const REPO_NAME = "muse-concept-stock-picker";
 const REPO_DESC =
   "参考当天财经新闻预测明日机构炒作概念，按相关性/估值/盈利质量/成长性/交易盘面量化打分的 A股选股仪表盘";
 const REPO_TOPICS = "a-share, quant, stock-picker, react, typescript, tailwindcss";
