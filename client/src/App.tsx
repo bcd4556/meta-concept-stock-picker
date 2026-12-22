@@ -174,8 +174,12 @@ export function App() {
   const refresh = useMutation({
     mutationFn: () => api.runPick({}),
     onSuccess: () => setRunNotice(null),
+    // A dropped long request does NOT mean the run failed — the server
+    // pipeline usually keeps going and the poll picks up its result (or
+    // its recorded failure reason). Only say we're confirming; the
+    // specific failure (stage + category) comes from the server status.
     onError: () =>
-      setRunNotice("这次没跑成，已保留上一份结果，再点「重新选股」重试即可"),
+      setRunNotice("和页面的连接中断了，正在确认选股结果（服务端可能还在跑）…"),
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
   });
@@ -332,13 +336,23 @@ export function App() {
     if (!running && localStartedAt !== null) setLocalStartedAt(null);
   }, [running, localStartedAt]);
 
+  // Specific failure from the server: which stage, which category
+  // (网络超时 / 数据源接口 / 模型接口 / 程序内部错误), and the reason.
+  // Only shown when the latest attempt actually failed (status.error);
+  // lastFailure alone may be an older failure a later run already fixed.
+  const lf = dash.data?.lastFailure;
   const statusError =
     !running && dash.data?.status.error
-      ? /too long|timeout|超时/i.test(dash.data.status.error)
-        ? "上次选股超时没跑成，已保留上一份结果，再点「重新选股」重试即可"
-        : "上次选股没跑成，已保留上一份结果，再点「重新选股」重试即可"
+      ? lf
+        ? `上次选股在「${lf.stageLabel}」失败（${lf.categoryLabel}）：${lf.message}。已保留上一份结果，再点「重新选股」重试即可`
+        : `上次选股没跑成：${dash.data.status.error.replace(/^Couldn't refresh [^:]+:\s*/, "").replace(/\. The data shown is from the last successful refresh\.?$/, "")}。已保留上一份结果，再点「重新选股」重试即可`
       : null;
-  const notice = runNotice ?? statusError;
+  // The connection-drop notice is only meaningful while we don't yet know
+  // the outcome; once the server reports success (no error, not running)
+  // it must not linger as a false failure.
+  const notice =
+    statusError ??
+    (running || dash.data?.status.error ? runNotice : null);
 
   const payload = dash.data?.run?.payload;
   const candidates = useMemo(() => {
@@ -393,7 +407,7 @@ export function App() {
                 className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2.5 text-center"
               >
                 <div className="text-[11px] text-[var(--dim)]">{i.name}</div>
-                <div className="num whitespace-nowrap text-sm font-semibold sm:text-base">{fmt(i.price)}</div>
+                <div className="num whitespace-nowrap text-[13px] font-semibold sm:text-base">{fmt(i.price)}</div>
                 <div className={`num text-xs ${colorOf(i.changePct)}`}>{pct(i.changePct)}</div>
               </div>
             ))}

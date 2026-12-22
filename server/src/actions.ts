@@ -61,6 +61,55 @@ const progressSchema = z
 interface ProgressState {
   startedAt: string;
   expectedTotalSec: number;
+  currentStage: StageId;
+}
+
+// Failure categories shown to the user, so a failed run says what kind of
+// problem it was instead of a bare "没跑成":
+//   network = connection dropped / timed out reaching a source
+//   source  = a data source (news/quotes/financials) answered with an error
+//             or no usable data
+//   model   = the inference call failed / timed out / returned bad structure
+//   code    = anything else (a bug on our side)
+type FailureCategory = "network" | "source" | "model" | "code";
+const CATEGORY_LABEL: Record<FailureCategory, string> = {
+  network: "网络超时",
+  source: "数据源接口问题",
+  model: "模型接口问题",
+  code: "程序内部错误",
+};
+
+class PipelineError extends Error {
+  category: FailureCategory;
+  constructor(category: FailureCategory, message: string) {
+    super(message);
+    this.category = category;
+  }
+}
+
+function classifyError(stage: StageId, error: unknown): { category: FailureCategory; message: string } {
+  if (error instanceof PipelineError) {
+    return { category: error.category, message: error.message };
+  }
+  const raw = error instanceof Error ? error.message : String(error);
+  const stageLabel =
+    STAGES.find((x) => x.id === stage)?.label ?? "选股";
+  if (/timeout|timed out|超时|abort/i.test(raw)) {
+    return {
+      category: stage === "predict" ? "model" : "network",
+      message: `${stageLabel}超时（${stage === "predict" ? "模型" : "数据源"}长时间无响应）`,
+    };
+  }
+  if (/fetch failed|network|ECONN|ENOTFOUND|socket|connection/i.test(raw)) {
+    return { category: "network", message: `${stageLabel}时网络连接失败` };
+  }
+  if (stage === "predict") {
+    return { category: "model", message: `模型预测失败：${raw.slice(0, 160)}` };
+  }
+  if (/接口|无数据|校验.*失败|未能生成/.test(raw)) {
+    return { category: "source", message: raw.slice(0, 200) };
+  }
+  return { category: "code", message: `${stageLabel}出错：${raw.slice(0, 160)}` };
 }
 
 async function reportProgress(
@@ -71,6 +120,7 @@ async function reportProgress(
   subDone = 0,
   subTotal = 0,
 ): Promise<void> {
+  state.currentStage = stage;
   const nowIso = new Date().toISOString();
   const db = ctx.db<typeof schema>();
   const row = {
@@ -252,6 +302,17 @@ export const Actions = {
       // (setInterval / visibility-gated polling can freeze in an iframe).
       serverNow: z.string(),
       progress: progressSchema,
+      // Most recent failed run's stage/category/reason, kept even after a
+      // later run succeeds (status.error is cleared on success).
+      lastFailure: z
+        .object({
+          stageLabel: z.string(),
+          category: z.string(),
+          categoryLabel: z.string(),
+          message: z.string(),
+          at: z.string(),
+        })
+        .nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -280,13 +341,30 @@ export const Actions = {
       // progress row belongs to that run (started near its attemptedAt);
       // a stale row from a previous run must not pose as current progress.
       let progress: z.infer<typeof progressSchema> = null;
+      const rowsP = await db
+        .select()
+        .from(schema.runProgress)
+        .where(eq(schema.runProgress.key, REFRESH_KEY))
+        .limit(1);
+      const progressRow = rowsP[0];
+      const lastFailure =
+        progressRow?.lastError && progressRow.lastErrorAt
+          ? {
+              stageLabel:
+                STAGES.find((x) => x.id === progressRow.lastErrorStage)
+                  ?.label ?? "选股",
+              category: progressRow.lastErrorCategory ?? "code",
+              categoryLabel:
+                CATEGORY_LABEL[
+                  (progressRow.lastErrorCategory as FailureCategory) ??
+                    "code"
+                ] ?? "程序内部错误",
+              message: progressRow.lastError,
+              at: progressRow.lastErrorAt,
+            }
+          : null;
       if (status.running) {
-        const rowsP = await db
-          .select()
-          .from(schema.runProgress)
-          .where(eq(schema.runProgress.key, REFRESH_KEY))
-          .limit(1);
-        const p = rowsP[0];
+        const p = progressRow;
         const attemptedMs = status.attemptedAt
           ? Date.parse(status.attemptedAt)
           : null;
@@ -319,6 +397,7 @@ export const Actions = {
         status,
         serverNow: new Date().toISOString(),
         progress,
+        lastFailure,
       };
     },
   }),
@@ -357,14 +436,32 @@ export const Actions = {
       const progressState: ProgressState = {
         startedAt: new Date().toISOString(),
         expectedTotalSec,
+        currentStage: "gather",
       };
-      const status = await refreshData(ctx, REFRESH_KEY, {
+      let status;
+      try {
+        status = await refreshData(ctx, REFRESH_KEY, {
         label: "选股结果",
         // Hard cap for the whole pipeline. Per-stage deadlines below keep a
         // normal run at ~1-2 min; this only bounds a pathological one so the
         // page never sits on "选股中" for ten minutes.
         timeoutMs: 240_000,
-        fetch: (signal) => buildPayload(ctx, signal, progressState),
+        fetch: async (signal) => {
+          try {
+            return await buildPayload(ctx, signal, progressState);
+          } catch (first) {
+            const elapsedSec =
+              (Date.now() - Date.parse(progressState.startedAt)) / 1000;
+            if (signal.aborted || elapsedSec > 100) throw first;
+            await reportProgress(
+              ctx,
+              progressState,
+              "gather",
+              "上一轮中途失败，自动整轮重试一次",
+            ).catch(() => undefined);
+            return buildPayload(ctx, signal, progressState);
+          }
+        },
         save: async (payload) => {
           await db.insert(schema.runs).values({
             dataDate: payload.dataDate,
@@ -384,7 +481,49 @@ export const Actions = {
           }
           await reportProgress(ctx, progressState, "done");
         },
-      });
+        });
+      } catch (error) {
+        // refreshData already recorded the failure in refresh status and
+        // kept the previous snapshot. Persist stage + category + reason so
+        // the page can say exactly what failed (and it stays answerable
+        // after a later run succeeds), then return the status instead of
+        // throwing — a thrown long request looks like a network drop to
+        // the page and used to surface as a generic "没跑成".
+        const { category, message } = classifyError(
+          progressState.currentStage,
+          error,
+        );
+        const nowIso = new Date().toISOString();
+        await db
+          .insert(schema.runProgress)
+          .values({
+            key: REFRESH_KEY,
+            stage: "failed",
+            detail: message,
+            expectedTotalSec,
+            startedAt: progressState.startedAt,
+            stageStartedAt: nowIso,
+            updatedAt: nowIso,
+            lastErrorStage: progressState.currentStage,
+            lastError: message,
+            lastErrorAt: nowIso,
+            lastErrorCategory: category,
+          })
+          .onConflictDoUpdate({
+            target: schema.runProgress.key,
+            set: {
+              stage: "failed",
+              detail: message,
+              updatedAt: nowIso,
+              lastErrorStage: progressState.currentStage,
+              lastError: message,
+              lastErrorAt: nowIso,
+              lastErrorCategory: category,
+            },
+          })
+          .catch(() => undefined);
+        status = await refreshStatus(ctx, REFRESH_KEY);
+      }
       ctx.invalidateQueries();
       return { status };
     },
@@ -564,12 +703,13 @@ interface Tape {
 
 async function fetchTape(code: string, signal: AbortSignal): Promise<Tape> {
   const sym = prefixOf(code) + code;
+  for (let attempt = 0; attempt < 2; attempt++) {
   try {
     const res = await fetch(
       `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sym},day,,,35,qfq`,
       { headers: UA, signal: deadline(signal, 8_000) },
     );
-    if (!res.ok) return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
+    if (!res.ok) throw new Error(`K线接口 ${res.status}`);
     const json = (await res.json()) as {
       data?: Record<string, { qfqday?: string[][]; day?: string[][] }>;
     };
@@ -592,8 +732,12 @@ async function fetchTape(code: string, signal: AbortSignal): Promise<Tape> {
       volExpansion: avgVol > 0 ? lastVol / avgVol : null,
     };
   } catch {
-    return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
+    if (attempt === 1 || signal.aborted)
+      return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
+    await new Promise((r) => setTimeout(r, 800));
   }
+  }
+  return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
 }
 
 interface Financials {
@@ -617,12 +761,13 @@ async function fetchFinancials(
   };
   const suffix = prefixOf(code) === "sh" ? "SH" : prefixOf(code) === "bj" ? "BJ" : "SZ";
   const filter = encodeURIComponent(`(SECUCODE="${code}.${suffix}")`);
+  for (let attempt = 0; attempt < 2; attempt++) {
   try {
     const res = await fetch(
       `https://datacenter.eastmoney.com/securities/api/data/get?type=RPT_F10_FINANCE_MAINFINADATA&sty=APP_F10_MAINFINADATA&filter=${filter}&p=1&ps=1&sr=-1&st=REPORT_DATE&source=HSF10&client=PC`,
       { headers: UA, signal: deadline(signal, 8_000) },
     );
-    if (!res.ok) return empty;
+    if (!res.ok) throw new Error(`财报接口 ${res.status}`);
     const json = (await res.json()) as {
       result?: { data?: Array<Record<string, unknown>> };
     };
@@ -644,8 +789,11 @@ async function fetchFinancials(
       ocfPerShare: g("MGJYXJJE"),
     };
   } catch {
-    return empty;
+    if (attempt === 1 || signal.aborted) return empty;
+    await new Promise((r) => setTimeout(r, 800));
   }
+  }
+  return empty;
 }
 
 // ---------- scoring (fixed weights, comparable across days) ----------
@@ -740,9 +888,12 @@ const proposalSchema = z.object({
         catalyst: z.string().describe("催化事件一句话，注明是盘后还是盘中消息"),
         rotation: z.string().describe("机构明天为何可能轮动到这个主题，一句话"),
         falsification: z.string().describe("什么情况说明这个判断错了，一句话"),
-        confidence: z.number().min(0).max(100),
+        confidence: z
+          .number()
+          .transform((v) => Math.max(0, Math.min(100, Math.round(v)))),
         catalystType: z
           .enum(["hard", "soft"])
+          .catch("soft")
           .describe("hard=政策文件/订单/业绩等硬催化，soft=会议表态/研报/热度"),
         candidates: z
           .array(
@@ -751,17 +902,48 @@ const proposalSchema = z.object({
               name: z.string(),
               tightness: z
                 .enum(["core", "related"])
+                .catch("related")
                 .describe("core=主营直接相关，related=有真实子公司/订单/产能"),
               rationale: z.string().describe("相关性依据一句话"),
             }),
           )
-          .min(3)
-          .max(6),
+          .min(2)
+          .max(8),
       }),
     )
-    .min(3)
+    .min(2)
     .max(5),
 });
+
+// One automatic retry for the model call: a transient inference timeout or
+// malformed structured output shouldn't cost the whole run (and the user a
+// manual re-click). The retry is announced in the progress detail.
+async function predictWithRetry(
+  ctx: Ctx,
+  signal: AbortSignal,
+  progress: ProgressState,
+  promptParts: string[],
+) {
+  const prompt = promptParts.join("\n");
+  try {
+    return await ctx.inference.complete(prompt, {
+      schema: proposalSchema,
+      timeout_secs: 130,
+    });
+  } catch (first) {
+    if (signal.aborted) throw first;
+    await reportProgress(
+      ctx,
+      progress,
+      "predict",
+      "模型第一次没返回可用结果，自动重试一次",
+    ).catch(() => undefined);
+    return ctx.inference.complete(prompt, {
+      schema: proposalSchema,
+      timeout_secs: 130,
+    });
+  }
+}
 
 async function buildPayload(
   ctx: Ctx,
@@ -773,7 +955,12 @@ async function buildPayload(
   const [news, searchA, searchB, indices] = await Promise.all([
     // A stalled news endpoint degrades to search-only instead of failing
     // (or hanging) the whole run.
-    fetchNews(signal).catch(() => [] as NewsItem[]),
+    fetchNews(signal)
+      .catch(async () => {
+        await new Promise((r) => setTimeout(r, 1500));
+        return fetchNews(signal);
+      })
+      .catch(() => [] as NewsItem[]),
     orNullAfter(
       ctx.tool.web_search(`A股 ${today} 收盘 概念板块 涨停 资金流向 复盘`, {
         language_code: "zh",
@@ -788,14 +975,27 @@ async function buildPayload(
     ),
     fetchIndexQuotes(signal),
   ]);
-  if (signal.aborted) throw new Error("选股超时");
-  if (news.length === 0 && !searchA && !searchB) {
-    throw new Error("今日新闻源暂时无数据");
+  let searchFallback = searchA ?? searchB;
+  if (!searchFallback && !signal.aborted) {
+    searchFallback = await orNullAfter(
+      ctx.tool.web_search(`A股 ${today} 收盘 复盘 概念板块`, {
+        language_code: "zh",
+      }),
+      25_000,
+    );
+  }
+  if (signal.aborted)
+    throw new PipelineError("network", "读今日快讯与盘面复盘超时（数据源长时间无响应）");
+  if (news.length === 0 && !searchA && !searchB && !searchFallback) {
+    throw new PipelineError(
+      "source",
+      "东方财富快讯和盘面搜索都没拿到数据（数据源接口问题）",
+    );
   }
 
   const snippets: string[] = [];
   const sources: Array<{ title: string; url: string }> = [];
-  for (const s of [searchA, searchB]) {
+  for (const s of [searchA, searchB, searchA || searchB ? null : searchFallback]) {
     const results =
       (s?.content as
         | { results?: Array<{ title: string; url: string | null; snippet: string | null }> }
@@ -817,8 +1017,7 @@ async function buildPayload(
     "predict",
     `已读快讯 ${news.length} 条，模型分析中（这步最耗时）`,
   );
-  const proposal = await ctx.inference.complete(
-    [
+  const proposal = await predictWithRetry(ctx, signal, progress, [
       `今天是 ${today}（Asia/Shanghai）。请基于下面的今日财经快讯和盘面复盘，预测下一个交易日机构资金最可能炒作的 3-5 个A股概念主题，并为每个主题挑 3-6 只紧密相关的候选股。`,
       `要求：`,
       `- 15:00 之后（盘后）的消息权重最高，因为还没被定价；盘中已经全板块涨停的主题明天更可能是兑现风险，除非有新的盘后催化，否则降级或不选。`,
@@ -831,9 +1030,7 @@ async function buildPayload(
       ``,
       `## 盘面复盘与资金流向（搜索摘要）`,
       snippets.join("\n\n").slice(0, 6000) || "（无）",
-    ].join("\n"),
-    { schema: proposalSchema, timeout_secs: 130 },
-  );
+  ]);
 
   // Dedupe candidates across themes, keep the tighter grade.
   const byCode = new Map<
@@ -855,7 +1052,8 @@ async function buildPayload(
     }
   }
   const codes = [...byCode.keys()].slice(0, 24);
-  if (codes.length === 0) throw new Error("未能生成有效候选股");
+  if (codes.length === 0)
+    throw new PipelineError("model", "模型没给出有效的6位股票代码");
 
   await reportProgress(
     ctx,
@@ -863,12 +1061,26 @@ async function buildPayload(
     "quotes",
     `${proposal.themes.length} 个主题 · ${codes.length} 只候选待校验`,
   );
-  const quotes = await fetchQuotes(codes, signal);
+  let quotes: Map<string, Quote>;
+  try {
+    quotes = await fetchQuotes(codes, signal);
+  } catch {
+    // Tencent quote hosts stall intermittently; one retry after a breath.
+    if (signal.aborted) throw new PipelineError("network", "行情校验超时（腾讯行情无响应）");
+    await new Promise((r) => setTimeout(r, 2000));
+    quotes = await fetchQuotes(codes, signal).catch(() => {
+      throw new PipelineError(
+        "source",
+        "腾讯行情接口两次都没响应（数据源接口问题）",
+      );
+    });
+  }
   const valid = codes.filter((code) => {
     const q = quotes.get(code);
     return q && q.price !== null && q.price > 0 && !/ST/i.test(q.name);
   });
-  if (valid.length === 0) throw new Error("候选股行情校验全部失败");
+  if (valid.length === 0)
+    throw new PipelineError("source", "候选股行情校验全部失败（腾讯行情无有效报价）");
 
   await reportProgress(
     ctx,
@@ -880,7 +1092,8 @@ async function buildPayload(
   );
   let enrichedDone = 0;
   const enriched = await mapLimited(valid, 6, async (code) => {
-    if (signal.aborted) throw new Error("选股超时");
+    if (signal.aborted)
+      throw new PipelineError("network", "拉财报与K线超时（数据源长时间无响应）");
     const [fin, tape] = await Promise.all([
       fetchFinancials(code, signal),
       fetchTape(code, signal),

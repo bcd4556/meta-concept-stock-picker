@@ -27,4 +27,11 @@ export const runProgress = sqliteTable("run_progress", {
   startedAt: text("started_at").notNull(),
   stageStartedAt: text("stage_started_at").notNull(),
   updatedAt: text("updated_at").notNull(),
+  // Most recent failure (stage id + human-readable reason + time). Kept
+  // across later successful runs: refresh status clears its error on
+  // success, which used to make "what was that error?" unanswerable.
+  lastErrorStage: text("last_error_stage"),
+  lastError: text("last_error"),
+  lastErrorAt: text("last_error_at"),
+  lastErrorCategory: text("last_error_category"),
 });
