@@ -1,0 +1,726 @@
+// A股量化选股 pipeline:
+//   same-day Eastmoney fast news + web search recap
+//   -> inference proposes next-day concept themes + tightly-related candidates
+//   -> every candidate verified & scored from live Tencent quotes/K-lines and
+//      Eastmoney financials (deterministic scoring, no invented numbers)
+//   -> snapshot saved as one run row; a failed refresh keeps the last snapshot.
+
+import {
+  defineAction,
+  refreshData,
+  refreshStatus,
+  refreshStatusSchema,
+  z,
+  type ActionsModule,
+  type Ctx,
+} from "@hatch/space-sdk";
+import { desc, lt } from "drizzle-orm";
+import * as schema from "./schema";
+
+const REFRESH_KEY = "pick";
+const UA = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" };
+
+// ---------- shared payload shapes (also the client contract) ----------
+
+const num = z.number().nullable();
+const themeSchema = z.object({
+  name: z.string(),
+  catalyst: z.string(),
+  rotation: z.string(),
+  falsification: z.string(),
+  confidence: z.number(),
+  catalystType: z.enum(["hard", "soft"]),
+});
+const candidateSchema = z.object({
+  code: z.string(),
+  name: z.string(),
+  theme: z.string(),
+  tightness: z.enum(["core", "related"]),
+  rationale: z.string(),
+  price: num,
+  changePct: num,
+  pe: num,
+  pb: num,
+  marketCapYi: num,
+  turnoverPct: num,
+  amountYi: num,
+  volumeRatio: num,
+  reportName: z.string().nullable(),
+  roe: num,
+  grossMargin: num,
+  netMargin: num,
+  revGrowth: num,
+  profitGrowth: num,
+  debtRatio: num,
+  distFromHighPct: num,
+  ret5dPct: num,
+  scores: z.object({
+    tightness: z.number(),
+    valuation: z.number(),
+    quality: z.number(),
+    growth: z.number(),
+    tape: z.number(),
+    total: z.number(),
+  }),
+  flags: z.array(z.string()),
+  entry: z.string(),
+  noBuy: z.string(),
+  invalidation: z.string(),
+  tier: z.string(),
+  shortlisted: z.boolean(),
+});
+const payloadSchema = z.object({
+  dataDate: z.string(),
+  targetDate: z.string(),
+  generatedAt: z.string(),
+  marketMood: z.string(),
+  indices: z.array(
+    z.object({ name: z.string(), price: num, changePct: num }),
+  ),
+  themes: z.array(themeSchema),
+  candidates: z.array(candidateSchema),
+  news: z.array(
+    z.object({ time: z.string(), title: z.string(), summary: z.string() }),
+  ),
+  sources: z.array(z.object({ title: z.string(), url: z.string() })),
+});
+type Payload = z.infer<typeof payloadSchema>;
+type Candidate = z.infer<typeof candidateSchema>;
+
+// ---------- actions ----------
+
+export const Actions = {
+  getDashboard: defineAction({
+    description:
+      "Returns the latest stock-picking run (themes, scored candidates, news) plus run history and refresh status.",
+    request: z.object({ runId: z.number().int().positive().optional() }),
+    response: z.object({
+      run: z
+        .object({
+          id: z.number(),
+          createdAt: z.string(),
+          payload: payloadSchema,
+        })
+        .nullable(),
+      history: z.array(
+        z.object({
+          id: z.number(),
+          dataDate: z.string(),
+          targetDate: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      status: refreshStatusSchema,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.runs)
+        .orderBy(desc(schema.runs.id))
+        .limit(30);
+      const chosen =
+        (args.runId ? rows.find((r) => r.id === args.runId) : undefined) ??
+        rows[0];
+      let run: { id: number; createdAt: string; payload: Payload } | null =
+        null;
+      if (chosen) {
+        const parsed = payloadSchema.safeParse(JSON.parse(chosen.payload));
+        if (parsed.success) {
+          run = {
+            id: chosen.id,
+            createdAt: chosen.createdAt.toISOString(),
+            payload: parsed.data,
+          };
+        }
+      }
+      return {
+        run,
+        history: rows.map((r) => ({
+          id: r.id,
+          dataDate: r.dataDate,
+          targetDate: r.targetDate,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        status: await refreshStatus(ctx, REFRESH_KEY),
+      };
+    },
+  }),
+
+  runPick: defineAction({
+    description:
+      "Runs the full picking pipeline now: reads today's financial news, predicts next trading day's concept themes, scores tightly-related candidates on valuation/quality/growth/tape, and saves the snapshot.",
+    request: z.object({}),
+    response: z.object({ status: refreshStatusSchema }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const status = await refreshData(ctx, REFRESH_KEY, {
+        label: "选股结果",
+        timeoutMs: 600_000,
+        fetch: (signal) => buildPayload(ctx, signal),
+        save: async (payload) => {
+          await db.insert(schema.runs).values({
+            dataDate: payload.dataDate,
+            targetDate: payload.targetDate,
+            payload: JSON.stringify(payload),
+          });
+          const rows = await db
+            .select({ id: schema.runs.id })
+            .from(schema.runs)
+            .orderBy(desc(schema.runs.id))
+            .limit(31);
+          const cutoff = rows[30];
+          if (cutoff) {
+            await db
+              .delete(schema.runs)
+              .where(lt(schema.runs.id, cutoff.id + 1));
+          }
+        },
+      });
+      ctx.invalidateQueries();
+      return { status };
+    },
+  }),
+} satisfies ActionsModule;
+
+// ---------- date helpers (Asia/Shanghai) ----------
+
+function shanghaiToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function nextWeekday(dateStr: string): string {
+  const d = new Date(`${dateStr}T12:00:00+08:00`);
+  do {
+    d.setDate(d.getDate() + 1);
+  } while (d.getDay() === 0 || d.getDay() === 6);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+// ---------- data fetching ----------
+
+interface NewsItem {
+  time: string;
+  title: string;
+  summary: string;
+}
+
+async function fetchNews(signal: AbortSignal): Promise<NewsItem[]> {
+  const url =
+    "https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=80&req_trace=1";
+  const res = await fetch(url, { headers: UA, signal });
+  if (!res.ok) throw new Error(`快讯接口 ${res.status}`);
+  const json = (await res.json()) as {
+    data?: {
+      fastNewsList?: Array<{
+        showTime?: string;
+        title?: string;
+        summary?: string;
+      }>;
+    };
+  };
+  const today = shanghaiToday();
+  const seen = new Set<string>();
+  const items: NewsItem[] = [];
+  for (const n of json.data?.fastNewsList ?? []) {
+    const title = (n.title ?? "").trim();
+    const time = n.showTime ?? "";
+    if (!title || seen.has(title)) continue;
+    if (!time.startsWith(today)) continue;
+    seen.add(title);
+    items.push({
+      time: time.slice(11, 16),
+      title,
+      summary: (n.summary ?? "").replace(/^【[^】]*】/, "").slice(0, 160),
+    });
+  }
+  return items;
+}
+
+function prefixOf(code: string): string {
+  if (/^(6|9)/.test(code) && !code.startsWith("920")) return "sh";
+  if (/^(4|8|920)/.test(code)) return "bj";
+  return "sz";
+}
+
+interface Quote {
+  name: string;
+  price: number | null;
+  changePct: number | null;
+  high: number | null;
+  low: number | null;
+  amountYi: number | null;
+  turnoverPct: number | null;
+  pe: number | null;
+  marketCapYi: number | null;
+  pb: number | null;
+  volumeRatio: number | null;
+}
+
+const fnum = (s: string | undefined): number | null => {
+  if (s === undefined || s === "" || s === "-") return null;
+  const v = Number(s);
+  return Number.isFinite(v) ? v : null;
+};
+
+async function fetchQuotes(
+  codes: string[],
+  signal: AbortSignal,
+): Promise<Map<string, Quote>> {
+  const q = codes.map((c) => prefixOf(c) + c).join(",");
+  const res = await fetch(`https://qt.gtimg.cn/q=${q}`, {
+    headers: UA,
+    signal,
+  });
+  if (!res.ok) throw new Error(`行情接口 ${res.status}`);
+  const buf = await res.arrayBuffer();
+  const text = new TextDecoder("gbk").decode(buf);
+  const map = new Map<string, Quote>();
+  for (const line of text.split(";")) {
+    const m = line.match(/v_(?:sh|sz|bj)(\d+)="([^"]*)"/);
+    if (!m || !m[1] || !m[2]) continue;
+    const p = m[2].split("~");
+    map.set(m[1], {
+      name: p[1] ?? "",
+      price: fnum(p[3]),
+      changePct: fnum(p[32]),
+      high: fnum(p[33]),
+      low: fnum(p[34]),
+      amountYi: fnum(p[37]) !== null ? (fnum(p[37]) ?? 0) / 10000 : null,
+      turnoverPct: fnum(p[38]),
+      pe: fnum(p[39]),
+      marketCapYi: fnum(p[45]),
+      pb: fnum(p[46]),
+      volumeRatio: fnum(p[49]),
+    });
+  }
+  return map;
+}
+
+async function fetchIndexQuotes(signal: AbortSignal) {
+  const defs: Array<[string, string]> = [
+    ["sh000001", "上证指数"],
+    ["sz399001", "深证成指"],
+    ["sz399006", "创业板指"],
+    ["sh000688", "科创50"],
+  ];
+  const res = await fetch(
+    `https://qt.gtimg.cn/q=${defs.map((d) => d[0]).join(",")}`,
+    { headers: UA, signal },
+  );
+  if (!res.ok) return defs.map((d) => ({ name: d[1], price: null, changePct: null }));
+  const text = new TextDecoder("gbk").decode(await res.arrayBuffer());
+  return defs.map(([sym, name]) => {
+    const m = text.match(new RegExp(`v_${sym}="([^"]*)"`));
+    const p = m?.[1]?.split("~") ?? [];
+    return { name, price: fnum(p[3]), changePct: fnum(p[32]) };
+  });
+}
+
+interface Tape {
+  distFromHighPct: number | null;
+  ret5dPct: number | null;
+  volExpansion: number | null;
+}
+
+async function fetchTape(code: string, signal: AbortSignal): Promise<Tape> {
+  const sym = prefixOf(code) + code;
+  try {
+    const res = await fetch(
+      `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sym},day,,,35,qfq`,
+      { headers: UA, signal },
+    );
+    if (!res.ok) return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
+    const json = (await res.json()) as {
+      data?: Record<string, { qfqday?: string[][]; day?: string[][] }>;
+    };
+    const rows = json.data?.[sym]?.qfqday ?? json.data?.[sym]?.day ?? [];
+    if (rows.length < 6) return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
+    const closes = rows.map((r) => Number(r[2]));
+    const highs = rows.map((r) => Number(r[3]));
+    const vols = rows.map((r) => Number(r[5]));
+    const last = closes[closes.length - 1] ?? 0;
+    const hi = Math.max(...highs.slice(-30));
+    const c5 = closes[closes.length - 6] ?? last;
+    const prevVols = vols.slice(-21, -1).filter((v) => v > 0);
+    const avgVol = prevVols.length
+      ? prevVols.reduce((a, b) => a + b, 0) / prevVols.length
+      : 0;
+    const lastVol = vols[vols.length - 1] ?? 0;
+    return {
+      distFromHighPct: hi > 0 ? ((last - hi) / hi) * 100 : null,
+      ret5dPct: c5 > 0 ? ((last - c5) / c5) * 100 : null,
+      volExpansion: avgVol > 0 ? lastVol / avgVol : null,
+    };
+  } catch {
+    return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
+  }
+}
+
+interface Financials {
+  reportName: string | null;
+  roe: number | null;
+  grossMargin: number | null;
+  netMargin: number | null;
+  revGrowth: number | null;
+  profitGrowth: number | null;
+  debtRatio: number | null;
+  ocfPerShare: number | null;
+}
+
+async function fetchFinancials(
+  code: string,
+  signal: AbortSignal,
+): Promise<Financials> {
+  const empty: Financials = {
+    reportName: null, roe: null, grossMargin: null, netMargin: null,
+    revGrowth: null, profitGrowth: null, debtRatio: null, ocfPerShare: null,
+  };
+  const suffix = prefixOf(code) === "sh" ? "SH" : prefixOf(code) === "bj" ? "BJ" : "SZ";
+  const filter = encodeURIComponent(`(SECUCODE="${code}.${suffix}")`);
+  try {
+    const res = await fetch(
+      `https://datacenter.eastmoney.com/securities/api/data/get?type=RPT_F10_FINANCE_MAINFINADATA&sty=APP_F10_MAINFINADATA&filter=${filter}&p=1&ps=1&sr=-1&st=REPORT_DATE&source=HSF10&client=PC`,
+      { headers: UA, signal },
+    );
+    if (!res.ok) return empty;
+    const json = (await res.json()) as {
+      result?: { data?: Array<Record<string, unknown>> };
+    };
+    const r = json.result?.data?.[0];
+    if (!r) return empty;
+    const g = (k: string): number | null =>
+      typeof r[k] === "number" ? (r[k] as number) : null;
+    return {
+      reportName:
+        typeof r["REPORT_DATE_NAME"] === "string"
+          ? (r["REPORT_DATE_NAME"] as string)
+          : null,
+      roe: g("ROEJQ"),
+      grossMargin: g("XSMLL"),
+      netMargin: g("XSJLL"),
+      revGrowth: g("TOTALOPERATEREVETZ"),
+      profitGrowth: g("PARENTNETPROFITTZ"),
+      debtRatio: g("ZCFZL"),
+      ocfPerShare: g("MGJYXJJE"),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+// ---------- scoring (fixed weights, comparable across days) ----------
+
+const clamp = (v: number, lo: number, hi: number) =>
+  Math.max(lo, Math.min(hi, v));
+const r1 = (v: number) => Math.round(v * 10) / 10;
+
+function valuationScore(q: Quote): number {
+  let s: number;
+  const pe = q.pe;
+  if (pe === null || pe <= 0) s = 3;
+  else if (pe < 15) s = 13;
+  else if (pe < 25) s = 11;
+  else if (pe < 40) s = 9;
+  else if (pe < 60) s = 6.5;
+  else if (pe < 100) s = 4;
+  else s = 2;
+  if (q.pb !== null) {
+    if (q.pb > 8) s -= 2;
+    else if (q.pb > 5) s -= 1;
+    else if (q.pb > 0 && q.pb < 1.5) s += 1;
+  }
+  if (q.marketCapYi !== null) {
+    if (q.marketCapYi >= 50 && q.marketCapYi <= 800) s += 1;
+    else if (q.marketCapYi > 3000) s -= 1.5;
+    else if (q.marketCapYi < 30) s -= 2;
+  }
+  return clamp(s, 0, 15);
+}
+
+function qualityScore(f: Financials): number {
+  let s = 0;
+  const roe = f.roe;
+  s += roe === null ? 2 : roe >= 20 ? 8 : roe >= 15 ? 7 : roe >= 10 ? 5.5 : roe >= 5 ? 4 : roe > 0 ? 2.5 : 0.5;
+  const nm = f.netMargin;
+  s += nm === null ? 1.5 : nm >= 20 ? 5 : nm >= 10 ? 4 : nm >= 5 ? 3 : nm > 0 ? 1.5 : 0;
+  const dr = f.debtRatio;
+  s += dr === null ? 2 : dr < 40 ? 4 : dr < 60 ? 3 : dr < 75 ? 1.5 : 0.5;
+  s += f.ocfPerShare === null ? 1.5 : f.ocfPerShare > 0 ? 3 : 0.5;
+  return clamp(s, 0, 20);
+}
+
+function growthScore(f: Financials): number {
+  let s = 0;
+  const rg = f.revGrowth;
+  s += rg === null ? 1.5 : rg >= 30 ? 7 : rg >= 15 ? 5.5 : rg >= 5 ? 4 : rg >= 0 ? 2.5 : rg >= -10 ? 1 : 0;
+  const pg = f.profitGrowth;
+  s += pg === null ? 1.5 : pg >= 50 ? 8 : pg >= 25 ? 6.5 : pg >= 10 ? 5 : pg >= 0 ? 3 : pg >= -20 ? 1.5 : 0.5;
+  if (rg !== null && pg !== null) {
+    if (rg > 10 && pg > 10) s += 3;
+    else if (rg > 0 && pg > 0) s += 1.5;
+  }
+  return clamp(s, 0, 20);
+}
+
+function limitPct(code: string): number {
+  if (/^(300|301|688)/.test(code)) return 20;
+  if (/^(4|8|920)/.test(code)) return 30;
+  return 10;
+}
+
+function tapeScore(code: string, q: Quote, t: Tape): number {
+  let s = 0;
+  const chg = q.changePct ?? 0;
+  const lim = limitPct(code);
+  if (chg >= lim - 0.3) s += 1.5; // limit-up: crowded, may be unbuyable
+  else if (chg >= 2 && chg <= 7) s += 5;
+  else if (chg >= 0 && chg < 2) s += 4;
+  else if (chg > 7) s += 3;
+  else if (chg > -3) s += 2.5;
+  else s += 1;
+  const ve = t.volExpansion;
+  s += ve === null ? 2.5 : ve >= 1.2 && ve <= 2.5 ? 5 : ve >= 0.8 && ve < 1.2 ? 3.5 : ve > 2.5 && ve <= 4 ? 3 : ve > 4 ? 1.5 : 2;
+  const to = q.turnoverPct;
+  s += to === null ? 2 : to >= 2 && to <= 10 ? 4 : (to >= 1 && to < 2) || (to > 10 && to <= 15) ? 2.5 : to > 15 ? 1 : 1.5;
+  const d = t.distFromHighPct;
+  s += d === null ? 2 : d <= -3 && d >= -15 ? 3.5 : d > -3 ? 2 : d >= -30 ? 2.5 : 1.5;
+  const r5 = t.ret5dPct;
+  s += r5 === null ? 1.5 : r5 >= 0 && r5 <= 10 ? 2.5 : r5 > 10 && r5 <= 20 ? 1.5 : r5 > 20 ? 0 : r5 >= -10 ? 2 : 1;
+  return clamp(s, 0, 20);
+}
+
+// ---------- pipeline ----------
+
+const proposalSchema = z.object({
+  marketMood: z.string().describe("一句话概括今日盘面情绪与资金方向"),
+  themes: z
+    .array(
+      z.object({
+        name: z.string().describe("概念主题名，如 机器人/低空经济"),
+        catalyst: z.string().describe("催化事件一句话，注明是盘后还是盘中消息"),
+        rotation: z.string().describe("机构明天为何可能轮动到这个主题，一句话"),
+        falsification: z.string().describe("什么情况说明这个判断错了，一句话"),
+        confidence: z.number().min(0).max(100),
+        catalystType: z
+          .enum(["hard", "soft"])
+          .describe("hard=政策文件/订单/业绩等硬催化，soft=会议表态/研报/热度"),
+        candidates: z
+          .array(
+            z.object({
+              code: z.string().describe("6位A股代码"),
+              name: z.string(),
+              tightness: z
+                .enum(["core", "related"])
+                .describe("core=主营直接相关，related=有真实子公司/订单/产能"),
+              rationale: z.string().describe("相关性依据一句话"),
+            }),
+          )
+          .min(3)
+          .max(6),
+      }),
+    )
+    .min(3)
+    .max(5),
+});
+
+async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
+  const today = shanghaiToday();
+  const [news, searchA, searchB, indices] = await Promise.all([
+    fetchNews(signal),
+    ctx.tool
+      .web_search(`A股 ${today} 收盘 概念板块 涨停 资金流向 复盘`, {
+        language_code: "zh",
+      })
+      .catch(() => null),
+    ctx.tool
+      .web_search(`财经新闻 ${today} 政策 产业 利好 A股 概念`, {
+        language_code: "zh",
+      })
+      .catch(() => null),
+    fetchIndexQuotes(signal),
+  ]);
+  if (news.length === 0 && !searchA && !searchB) {
+    throw new Error("今日新闻源暂时无数据");
+  }
+
+  const snippets: string[] = [];
+  const sources: Array<{ title: string; url: string }> = [];
+  for (const s of [searchA, searchB]) {
+    const results =
+      (s?.content as
+        | { results?: Array<{ title: string; url: string | null; snippet: string | null }> }
+        | null
+        | undefined)?.results ?? [];
+    for (const r of results) {
+      if (r.snippet) snippets.push(`【${r.title}】${r.snippet.slice(0, 900)}`);
+      if (r.url && sources.length < 6) sources.push({ title: r.title, url: r.url });
+    }
+  }
+  const newsText = news
+    .slice(0, 50)
+    .map((n) => `${n.time} ${n.title} ${n.summary}`)
+    .join("\n");
+
+  const proposal = await ctx.inference.complete(
+    [
+      `今天是 ${today}（Asia/Shanghai）。请基于下面的今日财经快讯和盘面复盘，预测下一个交易日机构资金最可能炒作的 3-5 个A股概念主题，并为每个主题挑 3-6 只紧密相关的候选股。`,
+      `要求：`,
+      `- 15:00 之后（盘后）的消息权重最高，因为还没被定价；盘中已经全板块涨停的主题明天更可能是兑现风险，除非有新的盘后催化，否则降级或不选。`,
+      `- 硬催化（政策文件带资金、签约订单、业绩预增、涨价/扩产带数字）优先于软消息（会议表态、研报、社交热度）。`,
+      `- 候选股只选主营直接相关（core）或有真实子公司/订单/产能（related）的，禁止仅靠名字沾边或参股蹭概念的边缘股；优先主板、流动性好的中盘股；禁止 ST 股、停牌股。`,
+      `- 代码必须是真实存在的6位A股代码，名字与代码必须对应，不确定的不要写。`,
+      ``,
+      `## 今日快讯（时间 标题 摘要）`,
+      newsText || "（快讯为空）",
+      ``,
+      `## 盘面复盘与资金流向（搜索摘要）`,
+      snippets.join("\n\n").slice(0, 6000) || "（无）",
+    ].join("\n"),
+    { schema: proposalSchema, timeout_secs: 240 },
+  );
+
+  // Dedupe candidates across themes, keep the tighter grade.
+  const byCode = new Map<
+    string,
+    { theme: string; tightness: "core" | "related"; rationale: string }
+  >();
+  for (const theme of proposal.themes) {
+    for (const c of theme.candidates) {
+      const code = c.code.replace(/\D/g, "");
+      if (!/^\d{6}$/.test(code)) continue;
+      const prev = byCode.get(code);
+      if (!prev || (prev.tightness === "related" && c.tightness === "core")) {
+        byCode.set(code, {
+          theme: theme.name,
+          tightness: c.tightness,
+          rationale: c.rationale,
+        });
+      }
+    }
+  }
+  const codes = [...byCode.keys()].slice(0, 24);
+  if (codes.length === 0) throw new Error("未能生成有效候选股");
+
+  const quotes = await fetchQuotes(codes, signal);
+  const valid = codes.filter((code) => {
+    const q = quotes.get(code);
+    return q && q.price !== null && q.price > 0 && !/ST/i.test(q.name);
+  });
+  if (valid.length === 0) throw new Error("候选股行情校验全部失败");
+
+  const enriched = await Promise.all(
+    valid.map(async (code) => {
+      const [fin, tape] = await Promise.all([
+        fetchFinancials(code, signal),
+        fetchTape(code, signal),
+      ]);
+      return { code, fin, tape };
+    }),
+  );
+
+  const candidates: Candidate[] = enriched.map(({ code, fin, tape }) => {
+    const q = quotes.get(code) as Quote;
+    const meta = byCode.get(code) as {
+      theme: string;
+      tightness: "core" | "related";
+      rationale: string;
+    };
+    const tightness = meta.tightness === "core" ? 25 : 16;
+    const valuation = r1(valuationScore(q));
+    const quality = r1(qualityScore(fin));
+    const growth = r1(growthScore(fin));
+    const tapeS = r1(tapeScore(code, q, tape));
+    const total = r1(tightness + valuation + quality + growth + tapeS);
+    const lim = limitPct(code);
+    const chg = q.changePct ?? 0;
+    const limitUp = chg >= lim - 0.3;
+
+    const flags: string[] = [];
+    if (limitUp) flags.push("今日涨停，明日可能买不进/高开兑现");
+    if (q.pe === null || q.pe <= 0) flags.push("PE为负或无盈利，估值无锚");
+    else if (q.pe > 80) flags.push(`PE ${r1(q.pe)} 倍偏高`);
+    if ((q.turnoverPct ?? 0) > 15) flags.push("换手过高，筹码松动");
+    if ((tape.ret5dPct ?? 0) > 20) flags.push("近5日涨幅过大，拥挤");
+    if ((q.marketCapYi ?? 0) > 3000) flags.push("市值过大，弹性有限");
+    if ((q.marketCapYi ?? 999) < 30) flags.push("市值过小，易被操纵");
+    if ((fin.profitGrowth ?? 0) < 0) flags.push("最新报告期净利润同比下滑");
+    if ((q.amountYi ?? 0) < 1) flags.push("成交额不足1亿，流动性弱");
+
+    const entry = limitUp
+      ? "明日只看集合竞价：高开≤3%且量能跟上才考虑，秒板/一字板不追"
+      : "明日高开≤3%且站稳分时均线（VWAP）上方再考虑；回踩今日收盘价附近不破可低吸";
+    const noBuy = `高开>${lim === 10 ? 5 : 8}%、主题龙头大幅低开或跌停、板块成交额明显萎缩时不买`;
+    const invalidation = `跌破今日低点${q.low !== null ? ` ${q.low}` : ""}，或主题催化被证伪/龙头走弱，即失效离场（T+1，次日处理）`;
+    const tier =
+      total >= 75
+        ? "重点盯 · 单票≤2成"
+        : total >= 65
+          ? "观察 · 单票≤1成"
+          : "备选 · 小仓位试错";
+
+    return {
+      code,
+      name: q.name,
+      theme: meta.theme,
+      tightness: meta.tightness,
+      rationale: meta.rationale,
+      price: q.price,
+      changePct: q.changePct,
+      pe: q.pe !== null && q.pe > 0 ? r1(q.pe) : q.pe,
+      pb: q.pb !== null ? r1(q.pb) : null,
+      marketCapYi: q.marketCapYi !== null ? Math.round(q.marketCapYi) : null,
+      turnoverPct: q.turnoverPct,
+      amountYi: q.amountYi !== null ? r1(q.amountYi) : null,
+      volumeRatio: q.volumeRatio,
+      reportName: fin.reportName,
+      roe: fin.roe !== null ? r1(fin.roe) : null,
+      grossMargin: fin.grossMargin !== null ? r1(fin.grossMargin) : null,
+      netMargin: fin.netMargin !== null ? r1(fin.netMargin) : null,
+      revGrowth: fin.revGrowth !== null ? r1(fin.revGrowth) : null,
+      profitGrowth: fin.profitGrowth !== null ? r1(fin.profitGrowth) : null,
+      debtRatio: fin.debtRatio !== null ? r1(fin.debtRatio) : null,
+      distFromHighPct:
+        tape.distFromHighPct !== null ? r1(tape.distFromHighPct) : null,
+      ret5dPct: tape.ret5dPct !== null ? r1(tape.ret5dPct) : null,
+      scores: { tightness, valuation, quality, growth, tape: tapeS, total },
+      flags,
+      entry,
+      noBuy,
+      invalidation,
+      tier,
+      shortlisted: false,
+    };
+  });
+
+  candidates.sort((a, b) => b.scores.total - a.scores.total);
+  candidates.slice(0, 5).forEach((c) => {
+    c.shortlisted = true;
+  });
+
+  const themes = [...proposal.themes]
+    .sort((a, b) => b.confidence - a.confidence)
+    .map(({ candidates: _c, ...t }) => t);
+
+  return {
+    dataDate: today,
+    targetDate: nextWeekday(today),
+    generatedAt: new Date().toISOString(),
+    marketMood: proposal.marketMood,
+    indices,
+    themes,
+    candidates,
+    news: news.slice(0, 30),
+    sources,
+  };
+}

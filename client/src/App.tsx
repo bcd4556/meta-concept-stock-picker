@@ -1,0 +1,487 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { api, type ApiResponse } from "./api";
+import { GithubPanel } from "./GithubPanel";
+
+type Dashboard = ApiResponse<typeof api, "getDashboard">;
+type Payload = NonNullable<Dashboard["run"]>["payload"];
+type Candidate = Payload["candidates"][number];
+
+const fmt = (v: number | null, digits = 2) =>
+  v === null ? "—" : v.toFixed(digits);
+const pct = (v: number | null) =>
+  v === null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(2)}%`;
+const colorOf = (v: number | null) =>
+  v === null || v === 0
+    ? "text-[var(--dim)]"
+    : v > 0
+      ? "text-[var(--up)]"
+      : "text-[var(--down)]";
+
+function ScoreBar({ label, value, max }: { label: string; value: number; max: number }) {
+  const ratio = Math.max(0, Math.min(1, value / max));
+  const tone = ratio >= 0.75 ? "var(--up)" : ratio >= 0.5 ? "var(--gold)" : "var(--dim)";
+  return (
+    <div className="flex items-center gap-2">
+      <span className="w-14 shrink-0 text-xs text-[var(--dim)]">{label}</span>
+      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
+        <div
+          className="h-full rounded-full"
+          style={{ width: `${ratio * 100}%`, background: tone }}
+        />
+      </div>
+      <span className="num w-12 shrink-0 text-right text-xs text-[var(--text)]">
+        {value}/{max}
+      </span>
+    </div>
+  );
+}
+
+function Metric({ label, value, tone }: { label: string; value: string; tone?: string }) {
+  return (
+    <div className="rounded-lg bg-[var(--surface2)] px-2.5 py-2">
+      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+      <div className={`num text-sm font-medium ${tone ?? "text-[var(--text)]"}`}>{value}</div>
+    </div>
+  );
+}
+
+function CandidateCard({ c, rank }: { c: Candidate; rank: number }) {
+  const [open, setOpen] = useState(rank <= 2);
+  return (
+    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="num text-sm text-[var(--dim)]">#{rank}</span>
+            <h3 className="text-lg font-semibold text-[var(--text)]">{c.name}</h3>
+            <span className="num text-xs text-[var(--dim)]">{c.code}</span>
+            {c.shortlisted && (
+              <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-[var(--on-accent)]">
+                精选
+              </span>
+            )}
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                c.tightness === "core"
+                  ? "bg-[var(--up)]/15 text-[var(--up)]"
+                  : "bg-[var(--gold)]/15 text-[var(--gold)]"
+              }`}
+            >
+              {c.tightness === "core" ? "核心相关" : "真实相关"}
+            </span>
+          </div>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            <span className="text-[var(--text)]">{c.theme}</span> · {c.rationale}
+          </p>
+          <p className="num mt-1.5 text-sm">
+            <span className="text-[var(--text)]">{fmt(c.price)}</span>{" "}
+            <span className={colorOf(c.changePct)}>{pct(c.changePct)}</span>
+            <span className="text-[var(--dim)]">
+              {" "}· PE {c.pe !== null && c.pe > 0 ? fmt(c.pe, 1) : "—"} · 市值{" "}
+              {c.marketCapYi === null ? "—" : `${c.marketCapYi}亿`} · 换手 {fmt(c.turnoverPct)}%
+            </span>
+          </p>
+        </div>
+        <div className="shrink-0 text-right">
+          <div className="num text-3xl font-bold leading-none text-[var(--gold)]">
+            {c.scores.total}
+          </div>
+          <div className="mt-1 text-[11px] text-[var(--dim)]">总分 / 100</div>
+          <div className="mt-1 text-[11px] font-medium text-[var(--text)]">{c.tier}</div>
+        </div>
+      </div>
+
+      <div className="mt-3 space-y-1.5">
+        <ScoreBar label="相关性" value={c.scores.tightness} max={25} />
+        <ScoreBar label="估值" value={c.scores.valuation} max={15} />
+        <ScoreBar label="盈利质量" value={c.scores.quality} max={20} />
+        <ScoreBar label="成长性" value={c.scores.growth} max={20} />
+        <ScoreBar label="交易盘面" value={c.scores.tape} max={20} />
+      </div>
+
+      {c.flags.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {c.flags.map((f) => (
+            <span
+              key={f}
+              className="rounded-md bg-[var(--up)]/10 px-2 py-1 text-[11px] text-[var(--up)]"
+            >
+              ⚠ {f}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="mt-3 w-full rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm font-medium text-[var(--text)]"
+      >
+        {open ? "收起指标与操作条件" : "看指标与操作条件"}
+      </button>
+
+      {open && (
+        <div className="mt-3">
+          <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+            <Metric label="PE(TTM)" value={c.pe !== null && c.pe > 0 ? fmt(c.pe, 1) : "亏损/无"} />
+            <Metric label="PB" value={fmt(c.pb)} />
+            <Metric label="成交额" value={c.amountYi === null ? "—" : `${c.amountYi}亿`} />
+            <Metric label="量比" value={fmt(c.volumeRatio)} />
+            <Metric label={`ROE${c.reportName ? `·${c.reportName}` : ""}`} value={c.roe === null ? "—" : `${c.roe}%`} />
+            <Metric label="毛利率" value={c.grossMargin === null ? "—" : `${c.grossMargin}%`} />
+            <Metric label="净利率" value={c.netMargin === null ? "—" : `${c.netMargin}%`} />
+            <Metric label="资产负债率" value={c.debtRatio === null ? "—" : `${c.debtRatio}%`} />
+            <Metric label="营收增速" value={pct(c.revGrowth)} tone={colorOf(c.revGrowth)} />
+            <Metric label="净利增速" value={pct(c.profitGrowth)} tone={colorOf(c.profitGrowth)} />
+            <Metric label="距30日高点" value={pct(c.distFromHighPct)} tone={colorOf(c.distFromHighPct)} />
+            <Metric label="近5日涨幅" value={pct(c.ret5dPct)} tone={colorOf(c.ret5dPct)} />
+          </div>
+          <dl className="mt-3 space-y-2 text-sm leading-relaxed">
+            <div>
+              <dt className="font-medium text-[var(--down)]">买入条件</dt>
+              <dd className="text-[var(--text)]">{c.entry}</dd>
+            </div>
+            <div>
+              <dt className="font-medium text-[var(--up)]">不买条件</dt>
+              <dd className="text-[var(--text)]">{c.noBuy}</dd>
+            </div>
+            <div>
+              <dt className="font-medium text-[var(--gold)]">失效信号</dt>
+              <dd className="text-[var(--text)]">{c.invalidation}</dd>
+            </div>
+          </dl>
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [runId, setRunId] = useState<number | undefined>(undefined);
+  const [themeFilter, setThemeFilter] = useState<string>("全部");
+  const [onlyShortlist, setOnlyShortlist] = useState(false);
+  const [showNews, setShowNews] = useState(false);
+  const [view, setView] = useState<"dashboard" | "github">("dashboard");
+
+  const dash = useQuery({
+    queryKey: ["dashboard", runId ?? null],
+    queryFn: () => api.getDashboard(runId ? { runId } : {}),
+  });
+  const refresh = useMutation({
+    mutationFn: () => api.runPick({}),
+    onError: () => {},
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+  });
+
+  const payload = dash.data?.run?.payload;
+  const candidates = useMemo(() => {
+    if (!payload) return [];
+    return payload.candidates.filter(
+      (c) =>
+        (themeFilter === "全部" || c.theme === themeFilter) &&
+        (!onlyShortlist || c.shortlisted),
+    );
+  }, [payload, themeFilter, onlyShortlist]);
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <main className="mx-auto max-w-3xl px-4 pb-10">
+        <nav aria-label="视图切换" className="flex gap-2 pt-4">
+          <button
+            type="button"
+            aria-pressed={view === "dashboard"}
+            onClick={() => setView("dashboard")}
+            className={`flex-1 rounded-lg px-4 py-2 text-sm font-semibold ${
+              view === "dashboard"
+                ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"
+            }`}
+          >
+            选股仪表盘
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === "github"}
+            onClick={() => setView("github")}
+            className={`flex-1 rounded-lg px-4 py-2 text-sm font-semibold ${
+              view === "github"
+                ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"
+            }`}
+          >
+            GitHub 发布包
+          </button>
+        </nav>
+        {view === "github" ? (
+          <GithubPanel />
+        ) : (
+          <>
+        {/* 指数条 */}
+        {payload && (
+          <section aria-label="主要指数" className="grid grid-cols-4 gap-2 pt-4">
+            {payload.indices.map((i) => (
+              <div
+                key={i.name}
+                className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2.5 text-center"
+              >
+                <div className="text-[11px] text-[var(--dim)]">{i.name}</div>
+                <div className="num whitespace-nowrap text-sm font-semibold sm:text-base">{fmt(i.price)}</div>
+                <div className={`num text-xs ${colorOf(i.changePct)}`}>{pct(i.changePct)}</div>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {/* 控制条 */}
+        <section className="mt-4 flex flex-wrap items-center gap-2">
+          <div className="min-w-0 w-full sm:w-auto sm:flex-1">
+            {payload ? (
+              <p className="text-sm text-[var(--dim)]">
+                基于 <span className="num text-[var(--text)]">{payload.dataDate}</span> 新闻与盘面 ·
+                目标交易日 <span className="num font-medium text-[var(--text)]">{payload.targetDate}</span>
+                <span className="text-xs">（遇假期顺延）</span>
+              </p>
+            ) : (
+              <p className="text-sm text-[var(--dim)]">收盘后读新闻、预测明日概念、量化打分选股</p>
+            )}
+            <p role="status" className="text-xs text-[var(--dim)]">
+              {refresh.isPending
+                ? "正在跑选股：读快讯 → 预测概念 → 拉行情财报打分，约1-3分钟…"
+                : dash.data?.status.error
+                  ? "这次没跑成，已保留上一份结果"
+                  : payload
+                    ? `北京时间 ${new Intl.DateTimeFormat("zh-CN", {
+                        timeZone: "Asia/Shanghai",
+                        month: "numeric",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        hour12: false,
+                      }).format(new Date(payload.generatedAt))} 生成 · 每个交易日收盘后自动更新`
+                    : "每个交易日收盘后自动更新"}
+            </p>
+          </div>
+          {(dash.data?.history.length ?? 0) > 1 && (
+            <label className="flex items-center gap-1 text-xs text-[var(--dim)]">
+              历史
+              <select
+                aria-label="选择历史选股结果"
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
+                value={runId ?? dash.data?.run?.id ?? ""}
+                onChange={(e) => {
+                  setRunId(Number(e.target.value));
+                  setThemeFilter("全部");
+                }}
+              >
+                {dash.data?.history.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.dataDate} → {h.targetDate}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <button
+            type="button"
+            onClick={() => refresh.mutate()}
+            disabled={refresh.isPending}
+            className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+          >
+            {refresh.isPending ? "选股中…" : payload ? "重新选股" : "立即选股"}
+          </button>
+        </section>
+
+        {dash.isPending && <p className="py-16 text-center text-sm text-[var(--dim)]">加载中…</p>}
+        {dash.error && (
+          <p className="py-16 text-center text-sm text-[var(--up)]">
+            加载失败，请稍后重试
+          </p>
+        )}
+
+        {!dash.isPending && !payload && (
+          <section className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+            <h2 className="text-lg font-semibold">还没有选股结果</h2>
+            <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm leading-relaxed text-[var(--dim)]">
+              <li>读取当天实时财经快讯（盘后消息权重最高）和盘面资金流向复盘</li>
+              <li>预测下一个交易日机构最可能炒作的 3-5 个概念主题，写清催化与证伪条件</li>
+              <li>每个主题只留主营或真实业务紧密相关的候选股，蹭概念的边缘股剔除</li>
+              <li>按相关性 25 / 估值 15 / 盈利质量 20 / 成长性 20 / 交易盘面 20 打分</li>
+              <li>输出最多 5 只精选，带买入条件、不买条件和失效信号</li>
+            </ol>
+            <p className="mt-3 text-sm text-[var(--dim)]">
+              点上方「立即选股」跑第一次；之后每个交易日收盘后自动更新。
+            </p>
+          </section>
+        )}
+
+        {payload && (
+          <>
+            <p className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm leading-relaxed">
+              <span className="font-medium text-[var(--gold)]">今日盘面 · </span>
+              {payload.marketMood}
+            </p>
+
+            {/* 明日概念榜 */}
+            <h2 className="mt-6 text-base font-semibold">明日概念预测</h2>
+            <section aria-label="明日概念主题" className="mt-2 space-y-2">
+              {payload.themes.map((t, i) => {
+                const active = themeFilter === t.name;
+                return (
+                  <button
+                    key={t.name}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setThemeFilter(active ? "全部" : t.name)}
+                    className={`block w-full rounded-[var(--radius)] border p-4 text-left ${
+                      active
+                        ? "border-[var(--accent)] bg-[var(--surface)]"
+                        : "border-[var(--border)] bg-[var(--surface)]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="num text-sm text-[var(--dim)]">{i + 1}</span>
+                      <span className="text-lg font-semibold">{t.name}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          t.catalystType === "hard"
+                            ? "bg-[var(--up)]/15 text-[var(--up)]"
+                            : "bg-[var(--surface2)] text-[var(--dim)]"
+                        }`}
+                      >
+                        {t.catalystType === "hard" ? "硬催化" : "软消息"}
+                      </span>
+                      <span className="ml-auto text-right">
+                        <span className="num text-xl font-bold text-[var(--gold)]">{t.confidence}</span>
+                        <span className="text-[11px] text-[var(--dim)]"> 置信度</span>
+                      </span>
+                    </div>
+                    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--surface2)]">
+                      <div
+                        className="h-full rounded-full bg-[var(--gold)]"
+                        style={{ width: `${t.confidence}%` }}
+                      />
+                    </div>
+                    <p className="mt-2.5 text-sm leading-relaxed">
+                      <span className="text-[var(--dim)]">催化 · </span>
+                      {t.catalyst}
+                    </p>
+                    <p className="mt-1 text-sm leading-relaxed">
+                      <span className="text-[var(--dim)]">轮动逻辑 · </span>
+                      {t.rotation}
+                    </p>
+                    <p className="mt-1 text-sm leading-relaxed">
+                      <span className="text-[var(--dim)]">证伪 · </span>
+                      {t.falsification}
+                    </p>
+                    <p className="mt-2 text-xs text-[var(--dim)]">
+                      {active ? "正在只看这个主题的候选股，点此看全部" : "点此只看这个主题的候选股"}
+                    </p>
+                  </button>
+                );
+              })}
+            </section>
+
+            {/* 候选股 */}
+            <div className="mt-6 flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold">
+                候选股排名
+                <span className="ml-2 text-sm font-normal text-[var(--dim)]">
+                  {themeFilter === "全部" ? "全部主题" : themeFilter} · {candidates.length} 只
+                </span>
+              </h2>
+              <label className="ml-auto flex cursor-pointer items-center gap-2 text-sm text-[var(--dim)]">
+                <input
+                  type="checkbox"
+                  checked={onlyShortlist}
+                  onChange={(e) => setOnlyShortlist(e.target.checked)}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+                只看精选 5 只
+              </label>
+            </div>
+            <section aria-label="候选股" className="mt-2 space-y-3">
+              {candidates.map((c) => (
+                <CandidateCard
+                  key={c.code}
+                  c={c}
+                  rank={payload.candidates.indexOf(c) + 1}
+                />
+              ))}
+              {candidates.length === 0 && (
+                <p className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-sm text-[var(--dim)]">
+                  这个筛选下没有候选股，换个主题看看。
+                </p>
+              )}
+            </section>
+
+            {/* 快讯依据 */}
+            <button
+              type="button"
+              aria-expanded={showNews}
+              onClick={() => setShowNews(!showNews)}
+              className="mt-6 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left text-sm font-medium"
+            >
+              {showNews ? "收起" : "查看"}选股依据 · {payload.dataDate} 财经快讯（{payload.news.length} 条）
+            </button>
+            {showNews && (
+              <section aria-label="财经快讯" className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2">
+                <ul className="divide-y divide-[var(--border)]">
+                  {payload.news.map((n, i) => (
+                    <li key={`${n.time}-${i}`} className="py-2.5">
+                      <p className="text-sm">
+                        <span className="num mr-2 text-xs text-[var(--gold)]">{n.time}</span>
+                        <span className="font-medium">{n.title}</span>
+                      </p>
+                      {n.summary && (
+                        <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{n.summary}</p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {payload.sources.length > 0 && (
+                  <p className="py-3 text-xs leading-relaxed text-[var(--dim)]">
+                    盘面复盘来源：
+                    {payload.sources.map((s, i) => (
+                      <span key={s.url}>
+                        {i > 0 && " · "}
+                        <a
+                          href={s.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[var(--gold)] underline"
+                        >
+                          {s.title.slice(0, 28)}
+                        </a>
+                      </span>
+                    ))}
+                  </p>
+                )}
+              </section>
+            )}
+          </>
+        )}
+
+        <footer className="mt-8 space-y-2 text-xs leading-relaxed text-[var(--dim)]">
+          <p>
+            打分权重固定：相关性 25 · 估值 15（PE/PB/市值）· 盈利质量 20（ROE/利润率/负债/现金流）·
+            成长性 20（营收与净利增速）· 交易盘面 20（涨幅/量能/换手/位置，涨停与大涨拥挤扣分）。
+            行情与K线来自腾讯行情，财报指标来自东方财富，快讯来自东方财富。
+          </p>
+          <p>
+            概念炒作翻脸很快，这份名单是概率排序的观察清单，不是收益保证。A股 T+1（当日买入次日才能卖），
+            主板涨跌停 ±10%、创业板/科创板 ±20%。开盘竞价（9:25）主题不确认，计划作废，不要摊低成本。
+            最终交易决策由你自己做。
+          </p>
+        </footer>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
