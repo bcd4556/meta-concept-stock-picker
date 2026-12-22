@@ -20,6 +20,56 @@ import * as schema from "./schema";
 const REFRESH_KEY = "pick";
 const UA = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" };
 
+// Per-source deadlines. Without these, one hung upstream (Eastmoney/Tencent
+// occasionally stall a connection) blocks the whole pipeline until the
+// overall refresh timeout — the page just looks frozen on "选股中".
+function deadline(parent: AbortSignal, ms: number): AbortSignal {
+  const controller = new AbortController();
+  if (parent.aborted) controller.abort(parent.reason);
+  else
+    parent.addEventListener("abort", () => controller.abort(parent.reason), {
+      once: true,
+    });
+  setTimeout(() => controller.abort(new Error("source timeout")), ms);
+  return controller.signal;
+}
+
+// For calls that take no AbortSignal (web_search): give up waiting after ms
+// and let the pipeline continue without that source.
+async function orNullAfter<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  try {
+    return await Promise.race([p.catch(() => null), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Bounded-concurrency map: firing ~48 quote/financial requests at once gets
+// throttled by the upstreams and makes the tail slower, not faster.
+async function mapLimited<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      const item = items[index] as T;
+      results[index] = await fn(item);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+  return results;
+}
+
 // ---------- shared payload shapes (also the client contract) ----------
 
 const num = z.number().nullable();
@@ -154,9 +204,18 @@ export const Actions = {
     response: z.object({ status: refreshStatusSchema }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
+      // One pipeline at a time: a second click (or the scheduled run landing
+      // while a manual run is going) must not start a competing pipeline —
+      // two concurrent runs double the inference/search load and both crawl.
+      // The caller polls getDashboard and picks up the running run's result.
+      const current = await refreshStatus(ctx, REFRESH_KEY);
+      if (current.running) return { status: current };
       const status = await refreshData(ctx, REFRESH_KEY, {
         label: "选股结果",
-        timeoutMs: 600_000,
+        // Hard cap for the whole pipeline. Per-stage deadlines below keep a
+        // normal run at ~1-2 min; this only bounds a pathological one so the
+        // page never sits on "选股中" for ten minutes.
+        timeoutMs: 240_000,
         fetch: (signal) => buildPayload(ctx, signal),
         save: async (payload) => {
           await db.insert(schema.runs).values({
@@ -218,7 +277,7 @@ interface NewsItem {
 async function fetchNews(signal: AbortSignal): Promise<NewsItem[]> {
   const url =
     "https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=80&req_trace=1";
-  const res = await fetch(url, { headers: UA, signal });
+  const res = await fetch(url, { headers: UA, signal: deadline(signal, 15_000) });
   if (!res.ok) throw new Error(`快讯接口 ${res.status}`);
   const json = (await res.json()) as {
     data?: {
@@ -273,18 +332,38 @@ const fnum = (s: string | undefined): number | null => {
   return Number.isFinite(v) ? v : null;
 };
 
+// Tencent quotes on two hosts, raced: qt.gtimg.cn intermittently accepts
+// the connection and then never responds (observed 2026-12-22 night, >12s
+// with 0 bytes), which used to stall the whole pipeline. web.sqt.gtimg.cn
+// serves the identical payload; whichever answers first wins.
+async function fetchQuoteText(
+  query: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const hosts = ["https://qt.gtimg.cn", "https://web.sqt.gtimg.cn"];
+  const attempts = hosts.map(async (host) => {
+    const res = await fetch(`${host}/q=${query}`, {
+      headers: UA,
+      signal: deadline(signal, 12_000),
+    });
+    if (!res.ok) throw new Error(`行情接口 ${res.status}`);
+    const text = new TextDecoder("gbk").decode(await res.arrayBuffer());
+    if (!text.includes('="')) throw new Error("行情接口无数据");
+    return text;
+  });
+  try {
+    return await Promise.any(attempts);
+  } catch {
+    throw new Error("行情接口超时或无响应");
+  }
+}
+
 async function fetchQuotes(
   codes: string[],
   signal: AbortSignal,
 ): Promise<Map<string, Quote>> {
   const q = codes.map((c) => prefixOf(c) + c).join(",");
-  const res = await fetch(`https://qt.gtimg.cn/q=${q}`, {
-    headers: UA,
-    signal,
-  });
-  if (!res.ok) throw new Error(`行情接口 ${res.status}`);
-  const buf = await res.arrayBuffer();
-  const text = new TextDecoder("gbk").decode(buf);
+  const text = await fetchQuoteText(q, signal);
   const map = new Map<string, Quote>();
   for (const line of text.split(";")) {
     const m = line.match(/v_(?:sh|sz|bj)(\d+)="([^"]*)"/);
@@ -314,12 +393,13 @@ async function fetchIndexQuotes(signal: AbortSignal) {
     ["sz399006", "创业板指"],
     ["sh000688", "科创50"],
   ];
-  const res = await fetch(
-    `https://qt.gtimg.cn/q=${defs.map((d) => d[0]).join(",")}`,
-    { headers: UA, signal },
-  );
-  if (!res.ok) return defs.map((d) => ({ name: d[1], price: null, changePct: null }));
-  const text = new TextDecoder("gbk").decode(await res.arrayBuffer());
+  let text: string;
+  try {
+    text = await fetchQuoteText(defs.map((d) => d[0]).join(","), signal);
+  } catch {
+    // Index strip is decoration; never let it stall or fail the run.
+    return defs.map((d) => ({ name: d[1], price: null, changePct: null }));
+  }
   return defs.map(([sym, name]) => {
     const m = text.match(new RegExp(`v_${sym}="([^"]*)"`));
     const p = m?.[1]?.split("~") ?? [];
@@ -338,7 +418,7 @@ async function fetchTape(code: string, signal: AbortSignal): Promise<Tape> {
   try {
     const res = await fetch(
       `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sym},day,,,35,qfq`,
-      { headers: UA, signal },
+      { headers: UA, signal: deadline(signal, 8_000) },
     );
     if (!res.ok) return { distFromHighPct: null, ret5dPct: null, volExpansion: null };
     const json = (await res.json()) as {
@@ -391,7 +471,7 @@ async function fetchFinancials(
   try {
     const res = await fetch(
       `https://datacenter.eastmoney.com/securities/api/data/get?type=RPT_F10_FINANCE_MAINFINADATA&sty=APP_F10_MAINFINADATA&filter=${filter}&p=1&ps=1&sr=-1&st=REPORT_DATE&source=HSF10&client=PC`,
-      { headers: UA, signal },
+      { headers: UA, signal: deadline(signal, 8_000) },
     );
     if (!res.ok) return empty;
     const json = (await res.json()) as {
@@ -537,19 +617,24 @@ const proposalSchema = z.object({
 async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
   const today = shanghaiToday();
   const [news, searchA, searchB, indices] = await Promise.all([
-    fetchNews(signal),
-    ctx.tool
-      .web_search(`A股 ${today} 收盘 概念板块 涨停 资金流向 复盘`, {
+    // A stalled news endpoint degrades to search-only instead of failing
+    // (or hanging) the whole run.
+    fetchNews(signal).catch(() => [] as NewsItem[]),
+    orNullAfter(
+      ctx.tool.web_search(`A股 ${today} 收盘 概念板块 涨停 资金流向 复盘`, {
         language_code: "zh",
-      })
-      .catch(() => null),
-    ctx.tool
-      .web_search(`财经新闻 ${today} 政策 产业 利好 A股 概念`, {
+      }),
+      30_000,
+    ),
+    orNullAfter(
+      ctx.tool.web_search(`财经新闻 ${today} 政策 产业 利好 A股 概念`, {
         language_code: "zh",
-      })
-      .catch(() => null),
+      }),
+      30_000,
+    ),
     fetchIndexQuotes(signal),
   ]);
+  if (signal.aborted) throw new Error("选股超时");
   if (news.length === 0 && !searchA && !searchB) {
     throw new Error("今日新闻源暂时无数据");
   }
@@ -587,7 +672,7 @@ async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
       `## 盘面复盘与资金流向（搜索摘要）`,
       snippets.join("\n\n").slice(0, 6000) || "（无）",
     ].join("\n"),
-    { schema: proposalSchema, timeout_secs: 240 },
+    { schema: proposalSchema, timeout_secs: 130 },
   );
 
   // Dedupe candidates across themes, keep the tighter grade.
@@ -619,15 +704,14 @@ async function buildPayload(ctx: Ctx, signal: AbortSignal): Promise<Payload> {
   });
   if (valid.length === 0) throw new Error("候选股行情校验全部失败");
 
-  const enriched = await Promise.all(
-    valid.map(async (code) => {
-      const [fin, tape] = await Promise.all([
-        fetchFinancials(code, signal),
-        fetchTape(code, signal),
-      ]);
-      return { code, fin, tape };
-    }),
-  );
+  const enriched = await mapLimited(valid, 6, async (code) => {
+    if (signal.aborted) throw new Error("选股超时");
+    const [fin, tape] = await Promise.all([
+      fetchFinancials(code, signal),
+      fetchTape(code, signal),
+    ]);
+    return { code, fin, tape };
+  });
 
   const candidates: Candidate[] = enriched.map(({ code, fin, tape }) => {
     const q = quotes.get(code) as Quote;

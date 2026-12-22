@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -167,16 +167,64 @@ export function App() {
   const [showNews, setShowNews] = useState(false);
   const [view, setView] = useState<"dashboard" | "github">("dashboard");
 
-  const dash = useQuery({
-    queryKey: ["dashboard", runId ?? null],
-    queryFn: () => api.getDashboard(runId ? { runId } : {}),
-  });
+  const [runNotice, setRunNotice] = useState<string | null>(null);
+  const [localStartedAt, setLocalStartedAt] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
   const refresh = useMutation({
     mutationFn: () => api.runPick({}),
-    onError: () => {},
+    onSuccess: () => setRunNotice(null),
+    onError: () =>
+      setRunNotice("这次没跑成，已保留上一份结果，再点「重新选股」重试即可"),
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
   });
+  const dash = useQuery({
+    queryKey: ["dashboard", runId ?? null],
+    queryFn: () => api.getDashboard(runId ? { runId } : {}),
+    // While a run is going (this tab's click, a reopened page, or the
+    // scheduled run), poll so the fresh result swaps in on its own and the
+    // button unlocks even if the original request connection dropped.
+    refetchInterval: (query) =>
+      refresh.isPending || query.state.data?.status.running ? 4000 : false,
+  });
+
+  const serverRunning = dash.data?.status.running ?? false;
+  const running = refresh.isPending || serverRunning;
+  const attemptedAt = dash.data?.status.attemptedAt;
+  const startedAt =
+    serverRunning && attemptedAt
+      ? Date.parse(attemptedAt)
+      : localStartedAt;
+  // Poll responses also advance the clock, so the elapsed display keeps
+  // moving even if the OS throttles the 1s interval timer.
+  const effectiveNow = Math.max(now, dash.dataUpdatedAt || 0);
+  const elapsedSec =
+    running && startedAt
+      ? Math.max(0, Math.floor((effectiveNow - startedAt) / 1000))
+      : 0;
+  const elapsedText = `${Math.floor(elapsedSec / 60)}分${String(elapsedSec % 60).padStart(2, "0")}秒`;
+  const stageHint =
+    elapsedSec < 25
+      ? "正在读今日快讯和盘面复盘"
+      : elapsedSec < 110
+        ? "正在预测明日概念主题（模型分析，这步最耗时）"
+        : "正在拉行情、财报逐只打分，或在等某个慢数据源返回";
+
+  useEffect(() => {
+    if (!running) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [running]);
+
+  const statusError =
+    !running && dash.data?.status.error
+      ? /too long|timeout|超时/i.test(dash.data.status.error)
+        ? "上次选股超时没跑成，已保留上一份结果，再点「重新选股」重试即可"
+        : "上次选股没跑成，已保留上一份结果，再点「重新选股」重试即可"
+      : null;
+  const notice = runNotice ?? statusError;
 
   const payload = dash.data?.run?.payload;
   const candidates = useMemo(() => {
@@ -250,11 +298,14 @@ export function App() {
             ) : (
               <p className="text-sm text-[var(--dim)]">收盘后读新闻、预测明日概念、量化打分选股</p>
             )}
-            <p role="status" className="text-xs text-[var(--dim)]">
-              {refresh.isPending
-                ? "正在跑选股：读快讯 → 预测概念 → 拉行情财报打分，约1-3分钟…"
-                : dash.data?.status.error
-                  ? "这次没跑成，已保留上一份结果"
+            <p
+              role="status"
+              className={`text-xs ${!running && notice ? "text-[var(--up)]" : "text-[var(--dim)]"}`}
+            >
+              {running
+                ? `正在选股 · 已用时 ${elapsedText}（通常1-2分钟，最长4分钟自动结束）`
+                : notice
+                  ? notice
                   : payload
                     ? `北京时间 ${new Intl.DateTimeFormat("zh-CN", {
                         timeZone: "Asia/Shanghai",
@@ -289,12 +340,48 @@ export function App() {
           )}
           <button
             type="button"
-            onClick={() => refresh.mutate()}
-            disabled={refresh.isPending}
+            onClick={() => {
+              setRunId(undefined);
+              setThemeFilter("全部");
+              setRunNotice(null);
+              setLocalStartedAt(Date.now());
+              refresh.mutate();
+            }}
+            disabled={running}
             className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
           >
-            {refresh.isPending ? "选股中…" : payload ? "重新选股" : "立即选股"}
+            {running
+              ? `选股中 ${elapsedText}`
+              : payload
+                ? "重新选股"
+                : "立即选股"}
           </button>
+          {running && (
+            <div className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              <div
+                role="progressbar"
+                aria-label="选股进度（按已用时估算）"
+                aria-valuemin={0}
+                aria-valuemax={240}
+                aria-valuenow={Math.min(elapsedSec, 240)}
+                className="h-1.5 overflow-hidden rounded-full bg-[var(--surface2)]"
+              >
+                <div
+                  className="h-full rounded-full bg-[var(--gold)] transition-[width] duration-1000"
+                  style={{
+                    width: `${Math.min(96, (elapsedSec / 150) * 100)}%`,
+                  }}
+                />
+              </div>
+              <p className="mt-2 text-sm text-[var(--text)]">
+                进度估算：{stageHint}
+              </p>
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+                读快讯 → 预测概念 → 拉行情财报打分，要串好几个数据源，所以要等一两分钟，不是卡死。
+                下面先看上一份结果，跑完会自动换成新的；关掉页面再回来也不会重复跑。
+              </p>
+            </div>
+          )}
         </section>
 
         {dash.isPending && <p className="py-16 text-center text-sm text-[var(--dim)]">加载中…</p>}
