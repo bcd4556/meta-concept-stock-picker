@@ -355,6 +355,7 @@ export function App() {
     (running || dash.data?.status.error ? runNotice : null);
 
   const payload = dash.data?.run?.payload;
+  const freshness = dash.data?.freshness;
   const candidates = useMemo(() => {
     if (!payload) return [];
     return payload.candidates.filter(
@@ -424,7 +425,7 @@ export function App() {
                 <span className="text-xs">（遇假期顺延）</span>
               </p>
             ) : (
-              <p className="text-sm text-[var(--dim)]">收盘后读新闻、预测明日概念、量化打分选股</p>
+              <p className="text-sm text-[var(--dim)]">收盘后读新闻、预测下一交易日概念、量化打分选股</p>
             )}
             <p
               role="status"
@@ -544,6 +545,21 @@ export function App() {
           )}
         </section>
 
+        {payload && freshness?.stale && (
+          <p
+            role="alert"
+            className="mt-4 rounded-[var(--radius)] border border-[var(--up)]/40 bg-[var(--up)]/10 px-4 py-3 text-sm leading-relaxed"
+          >
+            <span className="font-semibold text-[var(--up)]">这份结果已过期 · </span>
+            它基于 <span className="num">{freshness.effectiveDataDate}</span> 的盘面，
+            不是 <span className="num">{freshness.expectedDataDate}</span> 收盘后的新名单
+            （目标交易日应为 <span className="num">{freshness.expectedTargetDate}</span>，遇假期顺延）。
+            {running
+              ? "新一轮正在跑，跑完会自动换上；在此之前不要把下面名单当作新一轮名单用。"
+              : "点上方「重新选股」更新；在此之前不要把下面名单当作新一轮名单用。"}
+          </p>
+        )}
+
         {dash.isPending && <p className="py-16 text-center text-sm text-[var(--dim)]">加载中…</p>}
         {dash.error && (
           <p className="py-16 text-center text-sm text-[var(--up)]">
@@ -570,13 +586,20 @@ export function App() {
         {payload && (
           <>
             <p className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm leading-relaxed">
-              <span className="font-medium text-[var(--gold)]">今日盘面 · </span>
+              <span className="font-medium text-[var(--gold)]">
+                <span className="num">{payload.dataDate}</span> 盘面 ·{" "}
+              </span>
               {payload.marketMood}
             </p>
 
-            {/* 明日概念榜 */}
-            <h2 className="mt-6 text-base font-semibold">明日概念预测</h2>
-            <section aria-label="明日概念主题" className="mt-2 space-y-2">
+            {/* 目标日概念榜 */}
+            <h2 className="mt-6 text-base font-semibold">
+              概念预测
+              <span className="ml-2 text-sm font-normal text-[var(--dim)]">
+                目标交易日 <span className="num">{payload.targetDate}</span>
+              </span>
+            </h2>
+            <section aria-label="目标日概念主题" className="mt-2 space-y-2">
               {payload.themes.map((t, i) => {
                 const active = themeFilter === t.name;
                 return (

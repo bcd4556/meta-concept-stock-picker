@@ -26,8 +26,8 @@ const UA = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" };
 // within the current stage and derives the ETA from these weights, widening
 // the estimate when a stage overruns instead of pretending it is on time.
 const STAGES = [
-  { id: "gather", label: "读今日快讯与盘面复盘", expectedSec: 12, cumEndPct: 16 },
-  { id: "predict", label: "模型预测明日概念主题", expectedSec: 38, cumEndPct: 66 },
+  { id: "gather", label: "读快讯与盘面复盘", expectedSec: 12, cumEndPct: 16 },
+  { id: "predict", label: "模型预测目标日概念主题", expectedSec: 38, cumEndPct: 66 },
   { id: "quotes", label: "行情校验候选股", expectedSec: 6, cumEndPct: 74 },
   { id: "enrich", label: "拉财报与K线逐只打分", expectedSec: 16, cumEndPct: 95 },
   { id: "save", label: "打分落库", expectedSec: 3, cumEndPct: 100 },
@@ -313,6 +313,16 @@ export const Actions = {
           at: z.string(),
         })
         .nullable(),
+      // Whether the displayed (latest) run is behind the most recent
+      // completed close — e.g. the post-close refresh failed and the page
+      // is still showing yesterday's list. The client banners this so an
+      // old list is never mistaken for the new target day's picks.
+      freshness: z.object({
+        stale: z.boolean(),
+        effectiveDataDate: z.string().nullable(),
+        expectedDataDate: z.string(),
+        expectedTargetDate: z.string(),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -332,7 +342,14 @@ export const Actions = {
           run = {
             id: chosen.id,
             createdAt: chosen.createdAt.toISOString(),
-            payload: parsed.data,
+            payload: {
+              ...parsed.data,
+              ...correctedDates(
+                parsed.data.dataDate,
+                parsed.data.targetDate,
+                parsed.data.generatedAt,
+              ),
+            },
           };
         }
       }
@@ -390,14 +407,23 @@ export const Actions = {
         run,
         history: rows.map((r) => ({
           id: r.id,
-          dataDate: r.dataDate,
-          targetDate: r.targetDate,
+          ...correctedDates(
+            r.dataDate,
+            r.targetDate,
+            r.createdAt.toISOString(),
+          ),
           createdAt: r.createdAt.toISOString(),
         })),
         status,
         serverNow: new Date().toISOString(),
         progress,
         lastFailure,
+        // Only the latest run can be "stale"; a history run the user picked
+        // on purpose is old by definition and gets no banner.
+        freshness: freshnessOf(
+          run?.payload ?? null,
+          !!run && !!rows[0] && run.id === rows[0].id,
+        ),
       };
     },
   }),
@@ -531,27 +557,119 @@ export const Actions = {
 } satisfies ActionsModule;
 
 // ---------- date helpers (Asia/Shanghai) ----------
+//
+// The run's dataDate is the trading day the market data actually belongs
+// to, NOT the calendar day the pipeline happens to run on. A run at 00:05
+// or before the open reads the previous close, so its target is that same
+// calendar day; labeling it with the calendar date pushed the target one
+// day too far (observed 2026-12-23: a 00:05 run on Dec 22 data was labeled
+// target Dec 24). The quote timestamp is the ground truth; the clock
+// heuristic only backs it up when quotes are unreachable.
 
-function shanghaiToday(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
+interface ShanghaiParts {
+  date: string; // YYYY-MM-DD
+  minutes: number; // minutes since Shanghai midnight
+  weekday: number; // 0 = Sunday
 }
 
-function nextWeekday(dateStr: string): string {
-  const d = new Date(`${dateStr}T12:00:00+08:00`);
-  do {
-    d.setDate(d.getDate() + 1);
-  } while (d.getDay() === 0 || d.getDay() === 6);
-  return new Intl.DateTimeFormat("en-CA", {
+function shanghaiParts(at: Date = new Date()): ShanghaiParts {
+  const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(d);
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    weekday: "short",
+  }).formatToParts(at);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  const weekdayMap: Record<string, number> = {
+    Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
+  };
+  return {
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")),
+    weekday: weekdayMap[get("weekday")] ?? 1,
+  };
+}
+
+function shanghaiToday(): string {
+  return shanghaiParts().date;
+}
+
+// Pure calendar arithmetic on the YYYY-MM-DD string (UTC-anchored so the
+// server's own timezone can never shift the weekday).
+function shiftWeekday(dateStr: string, dir: 1 | -1): string {
+  const [y = 1970, m = 1, d = 1] = dateStr.split("-").map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  do {
+    date.setUTCDate(date.getUTCDate() + dir);
+  } while (date.getUTCDay() === 0 || date.getUTCDay() === 6);
+  return date.toISOString().slice(0, 10);
+}
+
+const nextWeekday = (dateStr: string) => shiftWeekday(dateStr, 1);
+const prevWeekday = (dateStr: string) => shiftWeekday(dateStr, -1);
+
+const OPEN_MINUTES = 9 * 60 + 30;
+const CLOSE_MINUTES = 15 * 60;
+
+// Most recent completed close as of now (weekday approximation; holidays
+// still read as their weekday, which the UI hedges with 遇假期顺延).
+function expectedDataDate(now: Date = new Date()): string {
+  const { date, minutes, weekday } = shanghaiParts(now);
+  if (weekday === 0 || weekday === 6) return prevWeekday(date);
+  if (minutes >= CLOSE_MINUTES) return date;
+  return prevWeekday(date);
+}
+
+// Resolve the trading day this run's data belongs to. quoteDate is the
+// date inside the index quote timestamp; before the open a refreshed
+// timestamp still carries the previous close, so clamp that case back.
+function resolveDataDate(quoteDate: string | null, now: Date = new Date()): string {
+  const { date: today, minutes } = shanghaiParts(now);
+  if (quoteDate && quoteDate <= today) {
+    if (quoteDate === today && minutes < OPEN_MINUTES) return prevWeekday(today);
+    return quoteDate;
+  }
+  return expectedDataDate(now);
+}
+
+// Runs saved before the date fix labeled pre-open data with the calendar
+// date; a run generated before the open on its claimed dataDate actually
+// read the previous close. Correct the displayed dates for such rows so
+// the header, history and stale banner all tell the same story (the stored
+// row itself is left untouched).
+function correctedDates(
+  dataDate: string,
+  targetDate: string,
+  generatedAtIso: string,
+): { dataDate: string; targetDate: string } {
+  const gen = shanghaiParts(new Date(generatedAtIso));
+  const mislabeled =
+    gen.date < dataDate ||
+    (gen.date === dataDate && gen.minutes < OPEN_MINUTES);
+  if (!mislabeled) return { dataDate, targetDate };
+  const effective = prevWeekday(dataDate);
+  return { dataDate: effective, targetDate: nextWeekday(effective) };
+}
+
+function freshnessOf(payload: Payload | null, isLatest: boolean) {
+  const expected = expectedDataDate();
+  const base = {
+    stale: false,
+    effectiveDataDate: null as string | null,
+    expectedDataDate: expected,
+    expectedTargetDate: nextWeekday(expected),
+  };
+  if (!payload || !isLatest) return base;
+  const effective = correctedDates(
+    payload.dataDate,
+    payload.targetDate,
+    payload.generatedAt,
+  ).dataDate;
+  return { ...base, effectiveDataDate: effective, stale: effective < expected };
 }
 
 // ---------- data fetching ----------
@@ -562,7 +680,13 @@ interface NewsItem {
   summary: string;
 }
 
-async function fetchNews(signal: AbortSignal): Promise<NewsItem[]> {
+// News from the data date onward: a pre-open / early-morning run needs the
+// previous evening's post-close catalysts plus overnight news, not just
+// items stamped with the calendar date.
+async function fetchNews(
+  signal: AbortSignal,
+  sinceDate: string,
+): Promise<NewsItem[]> {
   const url =
     "https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=80&req_trace=1";
   const res = await fetch(url, { headers: UA, signal: deadline(signal, 15_000) });
@@ -576,17 +700,19 @@ async function fetchNews(signal: AbortSignal): Promise<NewsItem[]> {
       }>;
     };
   };
-  const today = shanghaiToday();
+  const prefixDate = sinceDate !== shanghaiToday();
   const seen = new Set<string>();
   const items: NewsItem[] = [];
   for (const n of json.data?.fastNewsList ?? []) {
     const title = (n.title ?? "").trim();
     const time = n.showTime ?? "";
     if (!title || seen.has(title)) continue;
-    if (!time.startsWith(today)) continue;
+    if (time.slice(0, 10) < sinceDate) continue;
     seen.add(title);
     items.push({
-      time: time.slice(11, 16),
+      time: prefixDate
+        ? `${time.slice(5, 10)} ${time.slice(11, 16)}`
+        : time.slice(11, 16),
       title,
       summary: (n.summary ?? "").replace(/^【[^】]*】/, "").slice(0, 160),
     });
@@ -686,13 +812,24 @@ async function fetchIndexQuotes(signal: AbortSignal) {
     text = await fetchQuoteText(defs.map((d) => d[0]).join(","), signal);
   } catch {
     // Index strip is decoration; never let it stall or fail the run.
-    return defs.map((d) => ({ name: d[1], price: null, changePct: null }));
+    return {
+      indices: defs.map((d) => ({ name: d[1], price: null, changePct: null })),
+      quoteDate: null as string | null,
+    };
   }
-  return defs.map(([sym, name]) => {
+  // Field 30 is the quote timestamp (YYYYMMDDHHmmss) — the trading day the
+  // data belongs to, which anchors dataDate/targetDate for the whole run.
+  let quoteDate: string | null = null;
+  const indices = defs.map(([sym, name]) => {
     const m = text.match(new RegExp(`v_${sym}="([^"]*)"`));
     const p = m?.[1]?.split("~") ?? [];
+    const ts = p[30] ?? "";
+    if (!quoteDate && /^\d{8}/.test(ts)) {
+      quoteDate = `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`;
+    }
     return { name, price: fnum(p[3]), changePct: fnum(p[32]) };
   });
+  return { indices, quoteDate };
 }
 
 interface Tape {
@@ -880,13 +1017,13 @@ function tapeScore(code: string, q: Quote, t: Tape): number {
 // ---------- pipeline ----------
 
 const proposalSchema = z.object({
-  marketMood: z.string().describe("一句话概括今日盘面情绪与资金方向"),
+  marketMood: z.string().describe("一句话概括数据日期盘面情绪与资金方向"),
   themes: z
     .array(
       z.object({
         name: z.string().describe("概念主题名，如 机器人/低空经济"),
         catalyst: z.string().describe("催化事件一句话，注明是盘后还是盘中消息"),
-        rotation: z.string().describe("机构明天为何可能轮动到这个主题，一句话"),
+        rotation: z.string().describe("机构在目标交易日为何可能轮动到这个主题，一句话"),
         falsification: z.string().describe("什么情况说明这个判断错了，一句话"),
         confidence: z
           .number()
@@ -927,10 +1064,13 @@ async function predictWithRetry(
   promptParts: string[],
 ) {
   const prompt = promptParts.join("\n");
+  // 95s per attempt: two attempts plus gather/enrich stay inside the 240s
+  // whole-run cap, so a slow first model call still leaves room to retry
+  // instead of dying at the cap (the 2026-12-23 15:35 failure mode).
   try {
     return await ctx.inference.complete(prompt, {
       schema: proposalSchema,
-      timeout_secs: 130,
+      timeout_secs: 95,
     });
   } catch (first) {
     if (signal.aborted) throw first;
@@ -942,7 +1082,7 @@ async function predictWithRetry(
     ).catch(() => undefined);
     return ctx.inference.complete(prompt, {
       schema: proposalSchema,
-      timeout_secs: 130,
+      timeout_secs: 95,
     });
   }
 }
@@ -954,17 +1094,23 @@ async function buildPayload(
 ): Promise<Payload> {
   const today = shanghaiToday();
   await reportProgress(ctx, progress, "gather");
-  const [news, searchA, searchB, indices] = await Promise.all([
+  // Index quotes first: their timestamp fixes the trading day this run's
+  // data belongs to (previous close for pre-open/early-morning runs), and
+  // every other source keys off that date instead of the calendar date.
+  const { indices, quoteDate } = await fetchIndexQuotes(signal);
+  const dataDate = resolveDataDate(quoteDate);
+  const targetDate = nextWeekday(dataDate);
+  const [news, searchA, searchB] = await Promise.all([
     // A stalled news endpoint degrades to search-only instead of failing
     // (or hanging) the whole run.
-    fetchNews(signal)
+    fetchNews(signal, dataDate)
       .catch(async () => {
         await new Promise((r) => setTimeout(r, 1500));
-        return fetchNews(signal);
+        return fetchNews(signal, dataDate);
       })
       .catch(() => [] as NewsItem[]),
     orNullAfter(
-      ctx.tool.web_search(`A股 ${today} 收盘 概念板块 涨停 资金流向 复盘`, {
+      ctx.tool.web_search(`A股 ${dataDate} 收盘 概念板块 涨停 资金流向 复盘`, {
         language_code: "zh",
       }),
       30_000,
@@ -975,19 +1121,18 @@ async function buildPayload(
       }),
       30_000,
     ),
-    fetchIndexQuotes(signal),
   ]);
   let searchFallback = searchA ?? searchB;
   if (!searchFallback && !signal.aborted) {
     searchFallback = await orNullAfter(
-      ctx.tool.web_search(`A股 ${today} 收盘 复盘 概念板块`, {
+      ctx.tool.web_search(`A股 ${dataDate} 收盘 复盘 概念板块`, {
         language_code: "zh",
       }),
       25_000,
     );
   }
   if (signal.aborted)
-    throw new PipelineError("network", "读今日快讯与盘面复盘超时（数据源长时间无响应）");
+    throw new PipelineError("network", "读快讯与盘面复盘超时（数据源长时间无响应）");
   if (news.length === 0 && !searchA && !searchB && !searchFallback) {
     throw new PipelineError(
       "source",
@@ -1020,14 +1165,14 @@ async function buildPayload(
     `已读快讯 ${news.length} 条，模型分析中（这步最耗时）`,
   );
   const proposal = await predictWithRetry(ctx, signal, progress, [
-      `今天是 ${today}（Asia/Shanghai）。请基于下面的今日财经快讯和盘面复盘，预测下一个交易日机构资金最可能炒作的 3-5 个A股概念主题，并为每个主题挑 3-6 只紧密相关的候选股。`,
+      `现在是 ${today}（Asia/Shanghai）。本轮盘面数据日期是 ${dataDate}${dataDate === today ? "（今日盘面）" : "（最近一个交易日收盘）"}，目标交易日是 ${targetDate}。请基于下面的财经快讯和 ${dataDate} 盘面复盘，预测目标交易日 ${targetDate} 机构资金最可能炒作的 3-5 个A股概念主题，并为每个主题挑 3-6 只紧密相关的候选股。`,
       `要求：`,
-      `- 15:00 之后（盘后）的消息权重最高，因为还没被定价；盘中已经全板块涨停的主题明天更可能是兑现风险，除非有新的盘后催化，否则降级或不选。`,
+      `- ${dataDate} 15:00 之后（盘后）及此后到现在的消息权重最高，因为还没被定价；${dataDate} 盘中已经全板块涨停的主题在目标交易日更可能是兑现风险，除非有新的盘后催化，否则降级或不选。`,
       `- 硬催化（政策文件带资金、签约订单、业绩预增、涨价/扩产带数字）优先于软消息（会议表态、研报、社交热度）。`,
       `- 候选股只选主营直接相关（core）或有真实子公司/订单/产能（related）的，禁止仅靠名字沾边或参股蹭概念的边缘股；优先主板、流动性好的中盘股；禁止 ST 股、停牌股。`,
       `- 代码必须是真实存在的6位A股代码，名字与代码必须对应，不确定的不要写。`,
       ``,
-      `## 今日快讯（时间 标题 摘要）`,
+      `## 财经快讯（${dataDate} 起，时间 标题 摘要）`,
       newsText || "（快讯为空）",
       ``,
       `## 盘面复盘与资金流向（搜索摘要）`,
@@ -1128,8 +1273,12 @@ async function buildPayload(
     const chg = q.changePct ?? 0;
     const limitUp = chg >= lim - 0.3;
 
+    const targetLabel = targetDate === today ? "今日" : "明日";
     const flags: string[] = [];
-    if (limitUp) flags.push("今日涨停，明日可能买不进/高开兑现");
+    if (limitUp)
+      flags.push(
+        `${dataDate === today ? "今日" : "上一交易日"}涨停，${targetLabel}可能买不进/高开兑现`,
+      );
     if (q.pe === null || q.pe <= 0) flags.push("PE为负或无盈利，估值无锚");
     else if (q.pe > 80) flags.push(`PE ${r1(q.pe)} 倍偏高`);
     if ((q.turnoverPct ?? 0) > 15) flags.push("换手过高，筹码松动");
@@ -1140,10 +1289,10 @@ async function buildPayload(
     if ((q.amountYi ?? 0) < 1) flags.push("成交额不足1亿，流动性弱");
 
     const entry = limitUp
-      ? "明日只看集合竞价：高开≤3%且量能跟上才考虑，秒板/一字板不追"
-      : "明日高开≤3%且站稳分时均线（VWAP）上方再考虑；回踩今日收盘价附近不破可低吸";
+      ? `${targetLabel}只看集合竞价：高开≤3%且量能跟上才考虑，秒板/一字板不追`
+      : `${targetLabel}高开≤3%且站稳分时均线（VWAP）上方再考虑；回踩${dataDate === today ? "今日" : "上一交易日"}收盘价附近不破可低吸`;
     const noBuy = `高开>${lim === 10 ? 5 : 8}%、主题龙头大幅低开或跌停、板块成交额明显萎缩时不买`;
-    const invalidation = `跌破今日低点${q.low !== null ? ` ${q.low}` : ""}，或主题催化被证伪/龙头走弱，即失效离场（T+1，次日处理）`;
+    const invalidation = `跌破${dataDate === today ? "今日" : "上一交易日"}低点${q.low !== null ? ` ${q.low}` : ""}，或主题催化被证伪/龙头走弱，即失效离场（T+1，次日处理）`;
     const tier =
       total >= 75
         ? "重点盯 · 单票≤2成"
@@ -1195,8 +1344,8 @@ async function buildPayload(
     .map(({ candidates: _c, ...t }) => t);
 
   return {
-    dataDate: today,
-    targetDate: nextWeekday(today),
+    dataDate,
+    targetDate,
     generatedAt: new Date().toISOString(),
     marketMood: proposal.marketMood,
     indices,
